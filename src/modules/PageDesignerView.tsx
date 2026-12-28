@@ -1556,6 +1556,20 @@ export function PageDesignerView() {
             </button>
             <button
               type="button"
+              onClick={() => setActiveNav('cover')}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border border-border bg-ivory hover:bg-ivory-deep cursor-pointer"
+            >
+              Cover
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveNav('pdf')}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border border-border bg-ivory hover:bg-ivory-deep cursor-pointer"
+            >
+              Export PDF
+            </button>
+            <button
+              type="button"
               disabled={!activePage || saveState === 'saving'}
               onClick={() => {
                 if (!activePage) return;

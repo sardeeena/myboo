@@ -10,10 +10,12 @@ import { StudioProvider, useStudio } from './context/StudioContext.tsx';
 import { AIWriterView } from './modules/AIWriterView.tsx';
 import { BookPlannerView } from './modules/BookPlannerView.tsx';
 import { BookWorkspaceView } from './modules/BookWorkspaceView.tsx';
+import { CoverStudioView } from './modules/CoverStudioView.tsx';
 import { DashboardView } from './modules/DashboardView.tsx';
 import { IllustrationLabView } from './modules/IllustrationLabView.tsx';
 import { MyBooksView } from './modules/MyBooksView.tsx';
 import { PageDesignerView } from './modules/PageDesignerView.tsx';
+import { PdfProductionView } from './modules/PdfProductionView.tsx';
 import { PhaseWorkspaceView } from './modules/PhaseWorkspaceView.tsx';
 import { ResearchLabView } from './modules/ResearchLabView.tsx';
 import { SettingsView } from './modules/SettingsView.tsx';
@@ -41,6 +43,8 @@ function StudioShell() {
     if (activeNav === 'writer') return <AIWriterView />;
     if (activeNav === 'illustrations') return <IllustrationLabView />;
     if (activeNav === 'designer') return <PageDesignerView />;
+    if (activeNav === 'cover') return <CoverStudioView />;
+    if (activeNav === 'pdf') return <PdfProductionView />;
     if (activeNav === 'settings') return <SettingsView />;
     if (currentModule) return <PhaseWorkspaceView module={currentModule} />;
     return <DashboardView />;
@@ -55,7 +59,7 @@ function StudioShell() {
 
         <main
           className={`flex-1 w-full mx-auto px-4 sm:px-8 py-6 sm:py-8 ${
-            activeNav === 'designer' ? 'max-w-[1600px]' : 'max-w-[1280px]'
+            activeNav === 'designer' || activeNav === 'cover' ? 'max-w-[1600px]' : 'max-w-[1280px]'
           }`}
         >
           <SetupBanner />

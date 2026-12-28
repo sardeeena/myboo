@@ -37,9 +37,14 @@ MyBoo Book Studio uses **Supabase** exclusively for PostgreSQL persistence, user
    - Extended `public.templates` (`description`, `page_type`).
    - Immutable `public.page_versions` (SELECT/INSERT own only, no UPDATE/DELETE policy) with composite owner FKs.
    - Five `SECURITY INVOKER` (`SET search_path = ''`) RPCs: `save_page_layout` (optimistic concurrency raising SQLSTATE `40001`), `reorder_book_pages`, `duplicate_book_page`, `create_page_version`, and `restore_page_version` (saves `auto_recovery` snapshot before restoring).
-8. Verify that all **24 tables** exist in **Table Editor** with **RLS enabled**:
-   `profiles`, `projects`, `books`, `templates`, `book_pages`, `page_elements`, `page_versions`, `characters`, `illustrations`, `illustration_collections`, `illustration_styles`, `character_visual_references`, `ai_generations`, `validation_reports`, `project_versions`, `project_activities`, `exports`, `research_collections`, `research_records`, `book_plans`, `book_plan_approvals`, `book_continuity`, `writer_drafts`, `publishing_metadata`.
-9. Verify in **Storage** that two **private** buckets exist with `SELECT`, `INSERT`, `UPDATE`, and `DELETE` owner policies using `public.owns_book_storage_path(name)`:
+8. Paste and execute **`supabase/migrations/0007_phase7_cover_and_pdf.sql`**. This adds:
+   - `public.book_covers` (one current wraparound cover per book, RLS owner-scoped, composite FK, `revision_number`).
+   - Immutable `public.cover_versions` (SELECT/INSERT own only, no UPDATE/DELETE policy) with composite owner FKs.
+   - Extended `public.exports` columns (`file_name`, `checksum_sha256`, `ruleset_version`, `validation_report`, `error_message`, `created_from_revision`) and updated status constraint.
+   - Three `SECURITY INVOKER` (`SET search_path = ''`) RPCs: `save_book_cover` (raises SQLSTATE `40001` on conflict), `create_cover_version`, and `restore_cover_version` (creates `auto_recovery` snapshot before restoring + activity log).
+9. Verify that all **26 tables** exist in **Table Editor** with **RLS enabled**:
+   `profiles`, `projects`, `books`, `templates`, `book_pages`, `page_elements`, `page_versions`, `book_covers`, `cover_versions`, `characters`, `illustrations`, `illustration_collections`, `illustration_styles`, `character_visual_references`, `ai_generations`, `validation_reports`, `project_versions`, `project_activities`, `exports`, `research_collections`, `research_records`, `book_plans`, `book_plan_approvals`, `book_continuity`, `writer_drafts`, `publishing_metadata`.
+10. Verify in **Storage** that two **private** buckets exist with `SELECT`, `INSERT`, `UPDATE`, and `DELETE` owner policies using `public.owns_book_storage_path(name)`:
    - `book-assets` (images up to 15 MB)
    - `book-exports` (PDF/ZIP files up to 100 MB)
 
@@ -100,7 +105,7 @@ Do not run `supabase/seed.sql` in production without replacing `:USER_ID` with a
 
 ## 7. Security Checklist Before Launch
 
-- Confirm RLS is enabled on all 24 tables in `public`.
+- Confirm RLS is enabled on all 26 tables in `public`.
 - Confirm `book-assets` and `book-exports` remain **Private**.
 - Confirm AI keys (`GEMINI_API_KEY`, `AI_IMAGE_API_KEY`) are never exposed to client code or committed to Git.
 - Verify no unused service-role keys are placed in app hosting environment variables.

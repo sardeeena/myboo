@@ -76,3 +76,12 @@ export {
   pageVersionCreateSchema,
 } from '../shared/pageDesignerSchemas.ts';
 
+export {
+  COVER_ELEMENT_TYPES,
+  COVER_ZONES,
+  coverBackgroundSchema,
+  coverElementSchema,
+  coverSaveSchema,
+  coverVersionCreateSchema,
+  pdfExportRequestSchema,
+} from '../shared/coverSchemas.ts';

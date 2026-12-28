@@ -17,6 +17,8 @@ import {
   illustrationGenerateRequestSchema,
   illustrationStatusActionSchema,
   illustrationStyleInputSchema,
+  coverSaveSchema,
+  coverVersionCreateSchema,
   customTemplateCreateSchema,
   illustrationUploadRequestSchema,
   pageBulkActionSchema,
@@ -24,6 +26,7 @@ import {
   pageReorderSchema,
   pageSaveLayoutSchema,
   pageVersionCreateSchema,
+  pdfExportRequestSchema,
   planApprovalActionSchema,
   researchCollectionCreateSchema,
   researchRecordCreateSchema,
@@ -81,6 +84,22 @@ import {
   validatePageLayout,
   type DesignerElement,
 } from '../shared/pageDesignerSchemas.ts';
+import {
+  computeCoverWrapGeometry,
+  coverBackgroundSchema,
+  coverElementSchema,
+  createDefaultCoverElements,
+  validateCoverDesign,
+  type CoverBackgroundSpec,
+  type CoverElement,
+} from '../shared/coverSchemas.ts';
+import {
+  generateCoverPdf,
+  generateInteriorPdf,
+  type BookForPdf,
+  type PageForPdf,
+  type PdfImageAssetInput,
+} from './pdfEngine.ts';
 
 export { evaluatePlanApprovalGate, hasSignificantPlanChanges };
 
@@ -113,6 +132,7 @@ export interface ApiAppDeps {
   imageProviderFactory?: () => ImageProviderAdapter;
   aiRateLimitMax?: number;
   imageRateLimitMax?: number;
+  supabaseConfigured?: boolean;
 }
 
 function getStartOfUtcDayIso(): string {
@@ -154,7 +174,11 @@ export function createApiApp(deps: ApiAppDeps = {}): express.Express {
   const defaultJsonParser = express.json({ limit: '2mb' });
   const uploadJsonParser = express.json({ limit: '22mb' });
   app.use((req, res, next) => {
-    if (req.method === 'POST' && /^\/api\/books\/[^/]+\/illustrations\/upload$/.test(req.path)) {
+    if (
+      req.method === 'POST' &&
+      (/^\/api\/books\/[^/]+\/illustrations\/upload$/.test(req.path) ||
+        req.path === '/api/exports/local-pdf')
+    ) {
       next();
       return;
     }
@@ -4239,6 +4263,850 @@ export function createApiApp(deps: ApiAppDeps = {}): express.Express {
       return;
     }
     res.json({ ok: true });
+  });
+
+  // =========================================================================
+  // Phase 7 — Cover Studio & Vector PDF Production
+  // =========================================================================
+
+  const localPdfRequestSchema = z
+    .object({
+      export_type: z.enum(['interior_pdf', 'cover_pdf']),
+      include_proof_guides: z.boolean().optional().default(false),
+      page_count_override: z.number().int().min(24).max(828).nullable().optional(),
+      book: z.object({
+        title: z.string().trim().min(1).max(200),
+        subtitle: z.string().max(300).optional(),
+        description: z.string().max(2000).optional(),
+        author_name: z.string().max(160).optional(),
+        publisher_name: z.string().max(160).optional(),
+        keywords: z.array(z.string().max(80)).max(20).optional(),
+        book_format: z.enum(['paperback', 'hardcover', 'ebook']),
+        interior_type: z.enum(['black_and_white', 'standard_color', 'premium_color']),
+        paper_type: z.enum(['white', 'cream']),
+        ink_type: z.enum(['black', 'color']),
+        trim_size: z.string().min(1).max(40),
+        target_page_count: z.number().int().min(24).max(828),
+        bleed_config: z.enum(['no_bleed', 'bleed']),
+      }),
+      pages: z
+        .array(
+          z.object({
+            id: z.string().min(1).max(120),
+            page_number: z.number().int().min(1).max(828),
+            title: z.string().max(200).optional(),
+            bleed_enabled: z.boolean().nullable().optional(),
+            background_spec: z.record(z.string(), z.unknown()).nullable().optional(),
+          }),
+        )
+        .max(828)
+        .optional()
+        .default([]),
+      elementsByPage: z.record(z.string(), z.array(z.record(z.string(), z.unknown()))).optional().default({}),
+      cover: z
+        .object({
+          background_spec: coverBackgroundSchema.optional(),
+          elements: z.array(coverElementSchema).max(120).optional(),
+          include_barcode_zone: z.boolean().optional(),
+        })
+        .optional(),
+      images: z
+        .array(
+          z.object({
+            id: z.string().min(1).max(120),
+            mimeType: z.string().min(1).max(80),
+            base64: z.string().min(1).max(15_000_000),
+            widthPx: z.number().int().positive().nullable().optional(),
+            heightPx: z.number().int().positive().nullable().optional(),
+            title: z.string().max(160).optional(),
+          }),
+        )
+        .max(40)
+        .optional()
+        .default([]),
+    })
+    .strict();
+
+  function slugifyExportFileName(title: string, exportType: string, versionNumber: number): string {
+    const clean = title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48);
+    const kind = exportType === 'cover_pdf' ? 'cover' : 'interior';
+    return `${clean || 'myboo-book'}-${kind}-v${versionNumber}.pdf`;
+  }
+
+  function bookToKdpSpec(book: Record<string, unknown>): KdpSpecInput {
+    return {
+      book_format: (book.book_format as KdpSpecInput['book_format']) || 'paperback',
+      interior_type: (book.interior_type as KdpSpecInput['interior_type']) || 'black_and_white',
+      paper_type: (book.paper_type as KdpSpecInput['paper_type']) || 'white',
+      ink_type: (book.ink_type as KdpSpecInput['ink_type']) || 'black',
+      trim_size: typeof book.trim_size === 'string' ? book.trim_size : '8.5x11',
+      target_page_count: Number(book.target_page_count) || 80,
+      bleed_config: (book.bleed_config as KdpSpecInput['bleed_config']) || 'no_bleed',
+    };
+  }
+
+  function bookToPdfInput(book: Record<string, unknown>): BookForPdf {
+    return {
+      title: typeof book.title === 'string' ? book.title : 'Untitled Book',
+      subtitle: typeof book.subtitle === 'string' ? book.subtitle : '',
+      author_name: typeof book.author_name === 'string' ? book.author_name : '',
+      publisher_name: typeof book.publisher_name === 'string' ? book.publisher_name : '',
+      keywords: Array.isArray(book.keywords) ? (book.keywords as string[]) : [],
+      ...bookToKdpSpec(book),
+    };
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  async function loadSignedIllustrationRows(client: any, bookId: string) {
+    const { data: illustrations } = await client
+      .from('illustrations')
+      .select('*')
+      .eq('book_id', bookId)
+      .order('created_at', { ascending: false });
+    const rows = Array.isArray(illustrations) ? illustrations : [];
+    const results = [];
+    for (const row of rows) {
+      let signedUrl: string | null = null;
+      if (typeof row.storage_path === 'string' && row.storage_path) {
+        const { data: signed } = await client.storage
+          .from(cfg.assetsBucket)
+          .createSignedUrl(row.storage_path, 3600);
+        signedUrl = signed?.signedUrl ?? null;
+      }
+      results.push({ ...row, signed_url: signedUrl });
+    }
+    return results;
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  async function downloadImagesById(
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    client: any,
+    bookId: string,
+    neededIds: Set<string>,
+  ): Promise<Map<string, PdfImageAssetInput>> {
+    const map = new Map<string, PdfImageAssetInput>();
+    if (neededIds.size === 0) return map;
+    const { data: rows } = await client
+      .from('illustrations')
+      .select('id, storage_path, mime_type, width_px, height_px, title')
+      .eq('book_id', bookId)
+      .in('id', Array.from(neededIds));
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (!row?.storage_path) continue;
+      const { data: blob, error } = await client.storage
+        .from(cfg.assetsBucket)
+        .download(row.storage_path);
+      if (error || !blob) continue;
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      map.set(row.id, {
+        id: row.id,
+        mimeType: typeof row.mime_type === 'string' ? row.mime_type : 'application/octet-stream',
+        bytes,
+        widthPx: typeof row.width_px === 'number' ? row.width_px : null,
+        heightPx: typeof row.height_px === 'number' ? row.height_px : null,
+        title: typeof row.title === 'string' ? row.title : undefined,
+      });
+    }
+    return map;
+  }
+
+  app.get('/api/books/:id/cover', auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data: book, error: bookError } = await client
+      .from('books')
+      .select('*')
+      .eq('id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+    if (bookError || !book) {
+      res.status(404).json({ error: 'not_found', message: 'Book not found.' });
+      return;
+    }
+
+    const [{ data: cover }, { count: pageCount }, illustrations] = await Promise.all([
+      client
+        .from('book_covers')
+        .select('*')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle(),
+      client
+        .from('pages')
+        .select('id', { count: 'exact', head: true })
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id),
+      loadSignedIllustrationRows(client, idParsed.data),
+    ]);
+
+    const spec = bookToKdpSpec(book);
+    const pageCountOverride =
+      cover && typeof cover.page_count_override === 'number' ? cover.page_count_override : null;
+    const geometry = computeCoverWrapGeometry(spec, pageCountOverride);
+    const defaultElements = createDefaultCoverElements(
+      {
+        title: book.title,
+        subtitle: book.subtitle ?? '',
+        description: book.description ?? '',
+        author_name: book.author_name ?? '',
+        publisher_name: book.publisher_name ?? '',
+      },
+      geometry,
+    );
+    const elementsForReport = (cover?.elements as CoverElement[] | undefined) ?? defaultElements;
+    const validationReport = validateCoverDesign({
+      spec,
+      elements: elementsForReport,
+      includeBarcodeZone: cover ? Boolean(cover.include_barcode_zone) : true,
+      pageCountOverride,
+    });
+
+    res.json({
+      cover: cover ?? null,
+      geometry,
+      validationReport,
+      illustrations,
+      defaultElements,
+      actualPageCount: pageCount ?? 0,
+    });
+  });
+
+  app.put('/api/books/:id/cover', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const parsed = coverSaveSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+
+    const { data: book, error: bookError } = await client
+      .from('books')
+      .select('*')
+      .eq('id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+    if (bookError || !book) {
+      res.status(404).json({ error: 'not_found', message: 'Book not found.' });
+      return;
+    }
+
+    // Cross-book illustration ownership check
+    const elementsToSave = parsed.data.elements ?? [];
+    const referencedIllustrationIds = Array.from(
+      new Set(
+        elementsToSave
+          .map((el) => el.illustration_id)
+          .filter((id): id is string => typeof id === 'string' && id.length > 0),
+      ),
+    );
+    if (referencedIllustrationIds.length > 0) {
+      const { data: validIlls, error: illErr } = await client
+        .from('illustrations')
+        .select('id')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .in('id', referencedIllustrationIds);
+      const validIds = new Set((validIlls ?? []).map((r: { id: string }) => r.id));
+      if (illErr || referencedIllustrationIds.some((id) => !validIds.has(id))) {
+        res.status(404).json({
+          error: 'illustration_not_found',
+          message: 'One or more referenced illustrations do not belong to this book.',
+        });
+        return;
+      }
+    }
+
+    const spec = bookToKdpSpec(book);
+    const { data: existingCover } = await client
+      .from('book_covers')
+      .select('*')
+      .eq('book_id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+
+    const effectiveElements =
+      parsed.data.elements ??
+      (existingCover?.elements as CoverElement[] | undefined) ??
+      createDefaultCoverElements(
+        {
+          title: book.title,
+          subtitle: book.subtitle ?? '',
+          description: book.description ?? '',
+          author_name: book.author_name ?? '',
+          publisher_name: book.publisher_name ?? '',
+        },
+        computeCoverWrapGeometry(spec, parsed.data.page_count_override ?? existingCover?.page_count_override ?? null),
+      );
+
+    const effectiveBarcode =
+      parsed.data.include_barcode_zone ??
+      (existingCover ? Boolean(existingCover.include_barcode_zone) : true);
+    const effectivePageOverride =
+      parsed.data.page_count_override !== undefined
+        ? parsed.data.page_count_override
+        : (existingCover?.page_count_override ?? null);
+
+    const validationReport = validateCoverDesign({
+      spec,
+      elements: effectiveElements,
+      includeBarcodeZone: effectiveBarcode,
+      pageCountOverride: effectivePageOverride,
+    });
+
+    const rpcPayload: Record<string, unknown> = {
+      validation_report: validationReport,
+    };
+    if (parsed.data.title !== undefined) rpcPayload.title = parsed.data.title;
+    if (parsed.data.finish !== undefined) rpcPayload.finish = parsed.data.finish;
+    if (parsed.data.background_spec !== undefined) rpcPayload.background_spec = parsed.data.background_spec;
+    if (parsed.data.elements !== undefined) rpcPayload.elements = parsed.data.elements;
+    if (parsed.data.page_count_override !== undefined) {
+      rpcPayload.page_count_override = parsed.data.page_count_override;
+    }
+    if (parsed.data.include_barcode_zone !== undefined) {
+      rpcPayload.include_barcode_zone = parsed.data.include_barcode_zone;
+    }
+
+    const { data: saved, error: saveError } = await client.rpc('save_book_cover', {
+      p_book_id: idParsed.data,
+      p_expected_revision: parsed.data.expected_revision ?? null,
+      p_payload: rpcPayload,
+    });
+
+    if (saveError) {
+      const code = String(saveError.code ?? '');
+      const msg = String(saveError.message ?? '');
+      if (code === '40001' || /revision conflict/i.test(msg)) {
+        const { data: latest } = await client
+          .from('book_covers')
+          .select('*')
+          .eq('book_id', idParsed.data)
+          .eq('user_id', req.user!.id)
+          .maybeSingle();
+        res.status(409).json({
+          error: 'revision_conflict',
+          message: 'This cover was updated in another session. Review the latest version before saving.',
+          currentCover: latest ?? null,
+        });
+        return;
+      }
+      if (code === 'P0002') {
+        res.status(404).json({ error: 'not_found', message: 'Book not found.' });
+        return;
+      }
+      res.status(500).json({ error: 'save_failed', message: 'Could not save cover.' });
+      return;
+    }
+
+    res.json({
+      cover: saved,
+      validationReport,
+      geometry: computeCoverWrapGeometry(spec, effectivePageOverride),
+    });
+  });
+
+  app.get('/api/books/:id/cover/versions', auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data, error } = await client
+      .from('cover_versions')
+      .select('*')
+      .eq('book_id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .order('version_number', { ascending: false });
+    if (error) {
+      res.status(500).json({ error: 'query_failed' });
+      return;
+    }
+    res.json({ versions: data ?? [] });
+  });
+
+  app.post('/api/books/:id/cover/versions', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const parsed = coverVersionCreateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data, error } = await client.rpc('create_cover_version', {
+      p_book_id: idParsed.data,
+      p_label: parsed.data.label,
+      p_summary: parsed.data.summary ?? '',
+      p_version_kind: parsed.data.version_kind ?? 'manual',
+    });
+    if (error || !data) {
+      res.status(404).json({ error: 'create_failed', message: error?.message || 'Cover not found.' });
+      return;
+    }
+    res.status(201).json({ version: data });
+  });
+
+  app.post(
+    '/api/books/:id/cover/versions/:versionId/restore',
+    writeLimiter,
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const verParsed = uuidParamSchema.safeParse(req.params.versionId);
+      if (!idParsed.success || !verParsed.success) {
+        res.status(400).json({ error: 'invalid_id' });
+        return;
+      }
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+      const { data, error } = await client.rpc('restore_cover_version', {
+        p_book_id: idParsed.data,
+        p_version_id: verParsed.data,
+      });
+      if (error || !data) {
+        res.status(404).json({ error: 'restore_failed', message: error?.message || 'Cover version not found.' });
+        return;
+      }
+      res.json(data);
+    },
+  );
+
+  app.get('/api/books/:id/exports', auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data: book } = await client
+      .from('books')
+      .select('id')
+      .eq('id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+    if (!book) {
+      res.status(404).json({ error: 'not_found', message: 'Book not found.' });
+      return;
+    }
+
+    const { data: rows, error } = await client
+      .from('exports')
+      .select('*')
+      .eq('book_id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .order('created_at', { ascending: false });
+    if (error) {
+      res.status(500).json({ error: 'query_failed' });
+      return;
+    }
+
+    const exportsWithUrls = [];
+    for (const row of Array.isArray(rows) ? rows : []) {
+      let signedUrl: string | null = null;
+      if (row.status === 'completed' && typeof row.storage_path === 'string' && row.storage_path) {
+        const { data: signed } = await client.storage
+          .from(cfg.exportsBucket)
+          .createSignedUrl(row.storage_path, 3600);
+        signedUrl = signed?.signedUrl ?? null;
+      }
+      exportsWithUrls.push({ ...row, signed_url: signedUrl });
+    }
+    res.json({ exports: exportsWithUrls });
+  });
+
+  app.post('/api/books/:id/exports', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const parsed = pdfExportRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data: book, error: bookError } = await client
+      .from('books')
+      .select('*')
+      .eq('id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+    if (bookError || !book) {
+      res.status(404).json({ error: 'not_found', message: 'Book not found.' });
+      return;
+    }
+
+    const { export_type, include_proof_guides, page_count_override } = parsed.data;
+    const { data: prevExports } = await client
+      .from('exports')
+      .select('version_number')
+      .eq('book_id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .eq('export_type', export_type)
+      .order('version_number', { ascending: false })
+      .limit(1);
+    const nextVersion = (prevExports?.[0]?.version_number ?? 0) + 1;
+    const fileName = slugifyExportFileName(book.title, export_type, nextVersion);
+    const storagePath = `${req.user!.id}/${idParsed.data}/exports/${export_type}-v${nextVersion}.pdf`;
+
+    try {
+      let result: Awaited<ReturnType<typeof generateInteriorPdf>>;
+      let createdFromRevision: number | null = null;
+
+      if (export_type === 'interior_pdf') {
+        const { data: pages } = await client
+          .from('pages')
+          .select('*')
+          .eq('book_id', idParsed.data)
+          .eq('user_id', req.user!.id)
+          .order('page_number', { ascending: true });
+        const { data: elements } = await client
+          .from('page_elements')
+          .select('*')
+          .eq('book_id', idParsed.data)
+          .eq('user_id', req.user!.id)
+          .order('z_index', { ascending: true });
+
+        const elementsByPage: Record<string, DesignerElement[]> = {};
+        const neededIds = new Set<string>();
+        for (const el of Array.isArray(elements) ? elements : []) {
+          const pid = String(el.page_id ?? '');
+          if (!elementsByPage[pid]) elementsByPage[pid] = [];
+          elementsByPage[pid].push(el as DesignerElement);
+          if (typeof el.illustration_id === 'string' && el.illustration_id) {
+            neededIds.add(el.illustration_id);
+          }
+        }
+        const imagesById = await downloadImagesById(client, idParsed.data, neededIds);
+        result = await generateInteriorPdf({
+          book: bookToPdfInput(book),
+          pages: (Array.isArray(pages) ? pages : []) as PageForPdf[],
+          elementsByPage,
+          imagesById,
+          includeProofGuides: include_proof_guides,
+        });
+      } else {
+        const { data: cover } = await client
+          .from('book_covers')
+          .select('*')
+          .eq('book_id', idParsed.data)
+          .eq('user_id', req.user!.id)
+          .maybeSingle();
+
+        const spec = bookToKdpSpec(book);
+        const effOverride = page_count_override ?? cover?.page_count_override ?? null;
+        const geom = computeCoverWrapGeometry(spec, effOverride);
+        const bgSpec: CoverBackgroundSpec = cover?.background_spec ?? {
+          front: '#FAF7F1',
+          spine: '#1F1D1A',
+          back: '#FAF7F1',
+        };
+        const coverElements: CoverElement[] =
+          Array.isArray(cover?.elements) && cover.elements.length > 0
+            ? (cover.elements as CoverElement[])
+            : createDefaultCoverElements(
+                {
+                  title: book.title,
+                  subtitle: book.subtitle ?? '',
+                  description: book.description ?? '',
+                  author_name: book.author_name ?? '',
+                  publisher_name: book.publisher_name ?? '',
+                },
+                geom,
+              );
+        createdFromRevision = typeof cover?.revision_number === 'number' ? cover.revision_number : null;
+
+        const neededIds = new Set<string>();
+        for (const el of coverElements) {
+          if (typeof el.illustration_id === 'string' && el.illustration_id) {
+            neededIds.add(el.illustration_id);
+          }
+        }
+        const imagesById = await downloadImagesById(client, idParsed.data, neededIds);
+        result = await generateCoverPdf({
+          book: bookToPdfInput(book),
+          backgroundSpec: bgSpec,
+          elements: coverElements,
+          includeBarcodeZone: cover ? Boolean(cover.include_barcode_zone) : true,
+          pageCountOverride: effOverride,
+          imagesById,
+          includeProofGuides: include_proof_guides,
+        });
+      }
+
+      const { error: uploadError } = await client.storage
+        .from(cfg.exportsBucket)
+        .upload(storagePath, result.pdfBytes, {
+          contentType: 'application/pdf',
+          upsert: true,
+        });
+      if (uploadError) {
+        res.status(502).json({
+          error: 'storage_upload_failed',
+          message: 'Generated PDF could not be uploaded to private export storage.',
+        });
+        return;
+      }
+
+      const { data: inserted, error: insertError } = await client
+        .from('exports')
+        .insert({
+          book_id: idParsed.data,
+          user_id: req.user!.id,
+          export_type,
+          version_number: nextVersion,
+          file_name: fileName,
+          storage_path: storagePath,
+          page_count: result.pageCount,
+          trim_size: book.trim_size,
+          file_size_bytes: result.fileSizeBytes,
+          checksum_sha256: result.sha256,
+          ruleset_version: result.rulesetVersion,
+          created_from_revision: createdFromRevision,
+          validation_report: {
+            warnings: result.warnings,
+            width_in: result.widthIn,
+            height_in: result.heightIn,
+            embedded_image_count: result.embeddedImageCount,
+            skipped_image_count: result.skippedImageCount,
+            include_proof_guides,
+          },
+          status: 'completed',
+        })
+        .select('*')
+        .single();
+
+      if (insertError || !inserted) {
+        res.status(500).json({ error: 'record_failed', message: 'PDF uploaded but export record could not be saved.' });
+        return;
+      }
+
+      const { data: signed } = await client.storage
+        .from(cfg.exportsBucket)
+        .createSignedUrl(storagePath, 3600);
+
+      await client.from('project_activities').insert({
+        book_id: idParsed.data,
+        user_id: req.user!.id,
+        action: export_type === 'cover_pdf' ? 'Cover PDF exported' : 'Interior PDF exported',
+        summary: `Generated ${fileName} (${result.pageCount} page${result.pageCount === 1 ? '' : 's'}, ${Math.round(result.fileSizeBytes / 1024)} KB)`,
+        metadata: { export_id: inserted.id, version_number: nextVersion, sha256: result.sha256 },
+      });
+
+      res.status(201).json({
+        exportRecord: { ...inserted, signed_url: signed?.signedUrl ?? null },
+        signedUrl: signed?.signedUrl ?? null,
+        warnings: result.warnings,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: 'pdf_generation_failed',
+        message: err instanceof Error ? err.message : 'PDF generation failed.',
+      });
+    }
+  });
+
+  app.delete('/api/books/:id/exports/:exportId', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    const expParsed = uuidParamSchema.safeParse(req.params.exportId);
+    if (!idParsed.success || !expParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data: existing } = await client
+      .from('exports')
+      .select('id, storage_path')
+      .eq('id', expParsed.data)
+      .eq('book_id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+    if (!existing) {
+      res.status(404).json({ error: 'not_found', message: 'Export not found.' });
+      return;
+    }
+    if (existing.storage_path) {
+      await client.storage.from(cfg.exportsBucket).remove([existing.storage_path]);
+    }
+    const { error } = await client
+      .from('exports')
+      .delete()
+      .eq('id', expParsed.data)
+      .eq('book_id', idParsed.data)
+      .eq('user_id', req.user!.id);
+    if (error) {
+      res.status(500).json({ error: 'delete_failed' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // Local-dev-only binary PDF generator (strictly disabled when Supabase is configured)
+  app.post('/api/exports/local-pdf', uploadJsonParser, writeLimiter, async (req, res) => {
+    const isSupabaseActive =
+      deps.supabaseConfigured !== undefined
+        ? deps.supabaseConfigured
+        : buildPublicStatus(cfg).supabase.configured;
+    if (isSupabaseActive) {
+      res.status(403).json({
+        error: 'local_export_disabled',
+        message: 'Unauthenticated local PDF export is disabled when Supabase is configured. Use POST /api/books/:id/exports.',
+      });
+      return;
+    }
+
+    const parsed = localPdfRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
+      return;
+    }
+
+    const { export_type, include_proof_guides, page_count_override, book, pages, elementsByPage, cover, images } =
+      parsed.data;
+
+    const imagesById = new Map<string, PdfImageAssetInput>();
+    for (const img of images) {
+      try {
+        const bytes = new Uint8Array(Buffer.from(img.base64, 'base64'));
+        imagesById.set(img.id, {
+          id: img.id,
+          mimeType: img.mimeType,
+          bytes,
+          widthPx: img.widthPx ?? null,
+          heightPx: img.heightPx ?? null,
+          title: img.title,
+        });
+      } catch {
+        // Skip invalid base64 payload gracefully; pdfEngine will report a warning
+      }
+    }
+
+    try {
+      let result: Awaited<ReturnType<typeof generateInteriorPdf>>;
+      if (export_type === 'interior_pdf') {
+        result = await generateInteriorPdf({
+          book,
+          pages: pages as PageForPdf[],
+          elementsByPage: elementsByPage as unknown as Record<string, DesignerElement[]>,
+          imagesById,
+          includeProofGuides: include_proof_guides,
+        });
+      } else {
+        const geom = computeCoverWrapGeometry(
+          {
+            book_format: book.book_format,
+            interior_type: book.interior_type,
+            paper_type: book.paper_type,
+            ink_type: book.ink_type,
+            trim_size: book.trim_size,
+            target_page_count: book.target_page_count,
+            bleed_config: book.bleed_config,
+          },
+          page_count_override ?? null,
+        );
+        const bgSpec: CoverBackgroundSpec = cover?.background_spec ?? {
+          front: '#FAF7F1',
+          spine: '#1F1D1A',
+          back: '#FAF7F1',
+        };
+        const coverElements: CoverElement[] =
+          cover?.elements && cover.elements.length > 0
+            ? cover.elements
+            : createDefaultCoverElements(
+                {
+                  title: book.title,
+                  subtitle: book.subtitle ?? '',
+                  description: book.description ?? '',
+                  author_name: book.author_name ?? '',
+                  publisher_name: book.publisher_name ?? '',
+                },
+                geom,
+              );
+        result = await generateCoverPdf({
+          book,
+          backgroundSpec: bgSpec,
+          elements: coverElements,
+          includeBarcodeZone: cover?.include_barcode_zone ?? true,
+          pageCountOverride: page_count_override ?? null,
+          imagesById,
+          includeProofGuides: include_proof_guides,
+        });
+      }
+
+      const fileName = slugifyExportFileName(book.title, export_type, 1);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+      res.setHeader('X-MyBoo-Export-Sha256', result.sha256);
+      res.setHeader('X-MyBoo-Export-Page-Count', String(result.pageCount));
+      res.setHeader('X-MyBoo-Export-Width-In', String(result.widthIn));
+      res.setHeader('X-MyBoo-Export-Height-In', String(result.heightIn));
+      res.setHeader('X-MyBoo-Export-Ruleset', result.rulesetVersion);
+      res.setHeader('X-MyBoo-Export-Filename', fileName);
+      res.setHeader(
+        'X-MyBoo-Export-Warnings',
+        encodeURIComponent(JSON.stringify(result.warnings.slice(0, 20))),
+      );
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        'X-MyBoo-Export-Sha256, X-MyBoo-Export-Page-Count, X-MyBoo-Export-Width-In, X-MyBoo-Export-Height-In, X-MyBoo-Export-Ruleset, X-MyBoo-Export-Filename, X-MyBoo-Export-Warnings',
+      );
+      res.status(200).send(Buffer.from(result.pdfBytes));
+    } catch (err) {
+      res.status(500).json({
+        error: 'pdf_generation_failed',
+        message: err instanceof Error ? err.message : 'PDF generation failed.',
+      });
+    }
   });
 
   app.use('/api', (_req, res) => {
