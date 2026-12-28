@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import express from 'express';
 import { rateLimit } from 'express-rate-limit';
 import { z } from 'zod';
@@ -9,8 +10,14 @@ import {
   bookCreateSchema,
   bookPlanUpsertSchema,
   bookUpdateSchema,
+  characterVisualRefInputSchema,
   createActivitySchema,
   createVersionSchema,
+  illustrationCollectionSchema,
+  illustrationGenerateRequestSchema,
+  illustrationStatusActionSchema,
+  illustrationStyleInputSchema,
+  illustrationUploadRequestSchema,
   planApprovalActionSchema,
   researchCollectionCreateSchema,
   researchRecordCreateSchema,
@@ -23,9 +30,13 @@ import {
   writerValidateSchema,
 } from './validation.ts';
 import {
+  createConfiguredImageProvider,
   createConfiguredTextProvider,
+  getImageProviderDescriptor,
   getTextProviderDescriptor,
+  ImageProviderError,
   WriterProviderError,
+  type ImageProviderAdapter,
   type TextProviderAdapter,
 } from './providers.ts';
 import {
@@ -37,6 +48,18 @@ import {
   type BookPlanForGate,
   type PlanPageSnapshot,
 } from './writerService.ts';
+import {
+  buildSafeStorageObjectPath,
+  computeSha256Hex,
+  evaluateImageUsageLimits,
+  runIllustrationGeneration,
+} from './illustrationService.ts';
+import {
+  convertIllustrationToPageElement,
+  inspectImageBytes,
+  type AllowedImageMimeType,
+} from '../shared/illustrationSchemas.ts';
+import { validateIllustrationAsset } from '../shared/illustrationQc.ts';
 import {
   computeReadingMetrics,
   convertWriterContentToPageElements,
@@ -76,7 +99,9 @@ export interface ApiAppDeps {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   createClient?: (accessToken: string) => any;
   textProviderFactory?: () => TextProviderAdapter;
+  imageProviderFactory?: () => ImageProviderAdapter;
   aiRateLimitMax?: number;
+  imageRateLimitMax?: number;
 }
 
 function getStartOfUtcDayIso(): string {
@@ -90,6 +115,7 @@ export function createApiApp(deps: ApiAppDeps = {}): express.Express {
   const auth = deps.authMiddleware ?? requireSupabaseAuth;
   const getClient = deps.createClient ?? createUserSupabaseClient;
   const getTextProvider = deps.textProviderFactory ?? createConfiguredTextProvider;
+  const getImageProvider = deps.imageProviderFactory ?? createConfiguredImageProvider;
 
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
@@ -114,7 +140,15 @@ export function createApiApp(deps: ApiAppDeps = {}): express.Express {
     next();
   });
 
-  app.use(express.json({ limit: '2mb' }));
+  const defaultJsonParser = express.json({ limit: '2mb' });
+  const uploadJsonParser = express.json({ limit: '22mb' });
+  app.use((req, res, next) => {
+    if (req.method === 'POST' && /^\/api\/books\/[^/]+\/illustrations\/upload$/.test(req.path)) {
+      next();
+      return;
+    }
+    defaultJsonParser(req, res, next);
+  });
 
   const apiLimiter = rateLimit({
     windowMs: 60 * 1000,
@@ -140,6 +174,17 @@ export function createApiApp(deps: ApiAppDeps = {}): express.Express {
     message: {
       error: 'ai_rate_limited',
       message: 'AI generation rate limit reached. Please wait a moment before generating again.',
+    },
+  });
+
+  const imageGenerationLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: deps.imageRateLimitMax ?? 10,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+      error: 'image_rate_limited',
+      message: 'AI image generation rate limit reached. Please wait a moment before generating again.',
     },
   });
 
@@ -2050,6 +2095,1288 @@ export function createApiApp(deps: ApiAppDeps = {}): express.Express {
       isAiGenerated: false,
     });
     res.json({ report });
+  });
+
+  // ===========================================================================
+  // PHASE 5: ILLUSTRATION LAB
+  // ===========================================================================
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  async function fetchDailyImageUsage(client: any, userId: string, bookId: string) {
+    const startOfDay = getStartOfUtcDayIso();
+    const [{ data: userRows }, { data: bookRows }] = await Promise.all([
+      client
+        .from('ai_generations')
+        .select('estimated_cost_usd, status, task_type, created_at')
+        .eq('user_id', userId)
+        .gte('created_at', startOfDay),
+      client
+        .from('ai_generations')
+        .select('estimated_cost_usd, status, task_type, created_at')
+        .eq('user_id', userId)
+        .eq('book_id', bookId)
+        .gte('created_at', startOfDay),
+    ]);
+
+    const uImg = (Array.isArray(userRows) ? userRows : []).filter(
+      (r: { task_type?: string }) => r.task_type === 'image_generation',
+    );
+    const bImg = (Array.isArray(bookRows) ? bookRows : []).filter(
+      (r: { task_type?: string }) => r.task_type === 'image_generation',
+    );
+
+    const userImageCostTodayUsd = uImg.reduce(
+      (sum: number, r: { estimated_cost_usd?: number | null }) =>
+        sum + (typeof r.estimated_cost_usd === 'number' ? r.estimated_cost_usd : 0),
+      0,
+    );
+
+    return {
+      userImagesToday: uImg.length,
+      bookImagesToday: bImg.length,
+      userImageCostTodayUsd: Math.round(userImageCostTodayUsd * 100000) / 100000,
+    };
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  async function attachSignedUrls(client: any, rows: Record<string, unknown>[]) {
+    const bucket = getServerConfig().assetsBucket;
+    if (!client.storage || typeof client.storage.from !== 'function') return rows;
+    return Promise.all(
+      rows.map(async (row) => {
+        const path = typeof row.storage_path === 'string' ? row.storage_path : '';
+        if (!path) return { ...row, signed_url: null };
+        try {
+          const { data } = await client.storage.from(bucket).createSignedUrl(path, 3600);
+          return { ...row, signed_url: data?.signedUrl ?? null };
+        } catch {
+          return { ...row, signed_url: null };
+        }
+      }),
+    );
+  }
+
+  app.get('/api/books/:id/illustrations/overview', auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id', message: 'Invalid book ID.' });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data: book } = await client
+      .from('books')
+      .select('*')
+      .eq('id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+
+    if (!book) {
+      res.status(404).json({ error: 'not_found', message: 'Book not found or access denied.' });
+      return;
+    }
+
+    const [
+      { data: plan },
+      { data: continuity },
+      { data: drafts },
+      { data: collections },
+      { data: styles },
+      { data: charRefs },
+      { data: illustrations },
+      usage,
+    ] = await Promise.all([
+      client.from('book_plans').select('*').eq('book_id', idParsed.data).eq('user_id', req.user!.id).maybeSingle(),
+      client.from('book_continuity').select('*').eq('book_id', idParsed.data).eq('user_id', req.user!.id).maybeSingle(),
+      client
+        .from('writer_drafts')
+        .select('id, plan_page_id, version_number, status, is_current_accepted, structured_content, plain_text_summary')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .eq('is_current_accepted', true),
+      client
+        .from('illustration_collections')
+        .select('*')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .order('created_at', { ascending: false }),
+      client
+        .from('illustration_styles')
+        .select('*')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .order('created_at', { ascending: false }),
+      client
+        .from('character_visual_references')
+        .select('*')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .order('version_number', { ascending: false }),
+      client
+        .from('illustrations')
+        .select('*')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .order('created_at', { ascending: false }),
+      fetchDailyImageUsage(client, req.user!.id, idParsed.data),
+    ]);
+
+    const enrichedIllustrations = await attachSignedUrls(
+      client,
+      Array.isArray(illustrations) ? illustrations : [],
+    );
+    const providerDesc = getImageProviderDescriptor();
+    const limitStatus = evaluateImageUsageLimits(usage);
+    const publicCfg = buildPublicStatus(getServerConfig());
+
+    res.json({
+      book,
+      plan: plan ?? null,
+      continuity: continuity ?? null,
+      acceptedDrafts: drafts ?? [],
+      collections: collections ?? [],
+      styles: styles ?? [],
+      characterReferences: charRefs ?? [],
+      illustrations: enrichedIllustrations,
+      provider: {
+        ...providerDesc,
+        pricingConfigured: publicCfg.providers.image.pricingConfigured,
+        costNotice: publicCfg.providers.image.costNotice,
+        licensingNotice: publicCfg.providers.image.licensingNotice,
+      },
+      usage: { ...usage, ...limitStatus.limits },
+    });
+  });
+
+  // Collections
+  app.get('/api/books/:id/illustrations/collections', auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data, error } = await client
+      .from('illustration_collections')
+      .select('*')
+      .eq('book_id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .order('created_at', { ascending: false });
+    if (error) {
+      res.status(500).json({ error: 'query_failed' });
+      return;
+    }
+    res.json({ collections: data ?? [] });
+  });
+
+  app.post('/api/books/:id/illustrations/collections', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const parsed = illustrationCollectionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data: ownedBook } = await client
+      .from('books')
+      .select('id')
+      .eq('id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+    if (!ownedBook) {
+      res.status(404).json({ error: 'not_found', message: 'Book not found or access denied.' });
+      return;
+    }
+    const { data, error } = await client
+      .from('illustration_collections')
+      .insert({ ...parsed.data, book_id: idParsed.data, user_id: req.user!.id })
+      .select('*')
+      .single();
+    if (error || !data) {
+      res.status(500).json({ error: 'create_failed', message: 'Could not create collection.' });
+      return;
+    }
+    res.status(201).json({ collection: data });
+  });
+
+  // Style Profiles
+  app.get('/api/books/:id/illustrations/styles', auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data, error } = await client
+      .from('illustration_styles')
+      .select('*')
+      .eq('book_id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .order('created_at', { ascending: false });
+    if (error) {
+      res.status(500).json({ error: 'query_failed' });
+      return;
+    }
+    res.json({ styles: data ?? [] });
+  });
+
+  app.post('/api/books/:id/illustrations/styles', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const parsed = illustrationStyleInputSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data: ownedBook } = await client
+      .from('books')
+      .select('id')
+      .eq('id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+    if (!ownedBook) {
+      res.status(404).json({ error: 'not_found', message: 'Book not found or access denied.' });
+      return;
+    }
+    const { data, error } = await client
+      .from('illustration_styles')
+      .insert({ ...parsed.data, book_id: idParsed.data, user_id: req.user!.id })
+      .select('*')
+      .single();
+    if (error || !data) {
+      res.status(500).json({ error: 'create_failed', message: 'Could not save style profile.' });
+      return;
+    }
+    res.status(201).json({ style: data });
+  });
+
+  app.patch(
+    '/api/books/:id/illustrations/styles/:styleId',
+    writeLimiter,
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const styleParsed = uuidParamSchema.safeParse(req.params.styleId);
+      if (!idParsed.success || !styleParsed.success) {
+        res.status(400).json({ error: 'invalid_id' });
+        return;
+      }
+      const parsed = illustrationStyleInputSchema.partial().safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
+        return;
+      }
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+      const { data, error } = await client
+        .from('illustration_styles')
+        .update(parsed.data)
+        .eq('id', styleParsed.data)
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .select('*')
+        .single();
+      if (error || !data) {
+        res.status(404).json({ error: 'not_found', message: 'Style profile not found.' });
+        return;
+      }
+      res.json({ style: data });
+    },
+  );
+
+  // Character Visual References (versioned, immutable history)
+  app.get('/api/books/:id/illustrations/character-references', auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data, error } = await client
+      .from('character_visual_references')
+      .select('*')
+      .eq('book_id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .order('version_number', { ascending: false });
+    if (error) {
+      res.status(500).json({ error: 'query_failed' });
+      return;
+    }
+    res.json({ characterReferences: data ?? [] });
+  });
+
+  app.post(
+    '/api/books/:id/illustrations/character-references',
+    writeLimiter,
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      if (!idParsed.success) {
+        res.status(400).json({ error: 'invalid_id' });
+        return;
+      }
+      const parsed = characterVisualRefInputSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
+        return;
+      }
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+      const { data: ownedBook } = await client
+        .from('books')
+        .select('id')
+        .eq('id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+      if (!ownedBook) {
+        res.status(404).json({ error: 'not_found', message: 'Book not found or access denied.' });
+        return;
+      }
+
+      const { data: existingRefs } = await client
+        .from('character_visual_references')
+        .select('id, version_number')
+        .eq('book_id', idParsed.data)
+        .eq('character_key', parsed.data.character_key)
+        .eq('user_id', req.user!.id)
+        .order('version_number', { ascending: false })
+        .limit(1);
+
+      const latest = Array.isArray(existingRefs) && existingRefs[0] ? existingRefs[0] : null;
+      const nextVersion = latest ? latest.version_number + 1 : 1;
+
+      const { data, error } = await client
+        .from('character_visual_references')
+        .insert({
+          ...parsed.data,
+          book_id: idParsed.data,
+          user_id: req.user!.id,
+          version_number: nextVersion,
+          parent_ref_id: parsed.data.parent_ref_id ?? latest?.id ?? null,
+          approval_status: 'draft',
+          is_current_approved: false,
+          provenance: 'human_created',
+        })
+        .select('*')
+        .single();
+
+      if (error || !data) {
+        res.status(500).json({ error: 'create_failed', message: 'Could not save character reference version.' });
+        return;
+      }
+      res.status(201).json({ characterReference: data });
+    },
+  );
+
+  app.post(
+    '/api/books/:id/illustrations/character-references/:refId/approve',
+    writeLimiter,
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const refParsed = uuidParamSchema.safeParse(req.params.refId);
+      if (!idParsed.success || !refParsed.success) {
+        res.status(400).json({ error: 'invalid_id' });
+        return;
+      }
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+      const { data, error } = await client.rpc('approve_character_reference', {
+        p_book_id: idParsed.data,
+        p_ref_id: refParsed.data,
+      });
+      if (error || !data) {
+        res.status(404).json({ error: 'approve_failed', message: error?.message || 'Character reference not found.' });
+        return;
+      }
+      res.json({ characterReference: data });
+    },
+  );
+
+  // List & filter illustrations
+  app.get('/api/books/:id/illustrations', auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data: ownedBook } = await client
+      .from('books')
+      .select('id')
+      .eq('id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+    if (!ownedBook) {
+      res.status(404).json({ error: 'not_found', message: 'Book not found or access denied.' });
+      return;
+    }
+    const { data, error } = await client
+      .from('illustrations')
+      .select('*')
+      .eq('book_id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .order('created_at', { ascending: false });
+    if (error) {
+      res.status(500).json({ error: 'query_failed' });
+      return;
+    }
+
+    let list: Record<string, unknown>[] = Array.isArray(data) ? data : [];
+    const { plan_page_id, character_key, asset_kind, approval_status, collection_id, q } = req.query;
+    if (typeof plan_page_id === 'string' && plan_page_id) {
+      list = list.filter((r) => r.plan_page_id === plan_page_id);
+    }
+    if (typeof character_key === 'string' && character_key) {
+      list = list.filter((r) => r.character_key === character_key);
+    }
+    if (typeof asset_kind === 'string' && asset_kind) {
+      list = list.filter((r) => r.asset_kind === asset_kind);
+    }
+    if (typeof approval_status === 'string' && approval_status) {
+      list = list.filter((r) => r.approval_status === approval_status);
+    }
+    if (typeof collection_id === 'string' && collection_id) {
+      list = list.filter((r) => r.collection_id === collection_id);
+    }
+    if (typeof q === 'string' && q.trim()) {
+      const needle = q.trim().toLowerCase();
+      list = list.filter(
+        (r) =>
+          String(r.title ?? '').toLowerCase().includes(needle) ||
+          String(r.prompt ?? '').toLowerCase().includes(needle),
+      );
+    }
+
+    const enriched = await attachSignedUrls(client, list);
+    res.json({ illustrations: enriched });
+  });
+
+  // Secure Manual Image Upload (validates magic bytes, MIME, size, dimensions & ownership)
+  app.post(
+    '/api/books/:id/illustrations/upload',
+    uploadJsonParser,
+    writeLimiter,
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      if (!idParsed.success) {
+        res.status(400).json({ error: 'invalid_id', message: 'Invalid book ID.' });
+        return;
+      }
+      const parsed = illustrationUploadRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'validation_failed',
+          message: 'Invalid illustration upload payload.',
+          issues: parsed.error.flatten().fieldErrors,
+        });
+        return;
+      }
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+
+      const { data: book } = await client
+        .from('books')
+        .select('*')
+        .eq('id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+
+      if (!book) {
+        res.status(404).json({ error: 'not_found', message: 'Book not found or access denied.' });
+        return;
+      }
+
+      // Cross-book check on collection / style / character_ref / parent if provided
+      if (parsed.data.collection_id) {
+        const { data: col } = await client
+          .from('illustration_collections')
+          .select('id')
+          .eq('id', parsed.data.collection_id)
+          .eq('book_id', idParsed.data)
+          .eq('user_id', req.user!.id)
+          .maybeSingle();
+        if (!col) {
+          res.status(404).json({ error: 'collection_not_found', message: 'Collection does not belong to this book.' });
+          return;
+        }
+      }
+
+      let versionGroupId: string = crypto.randomUUID();
+      let nextVersion = 1;
+      if (parsed.data.parent_illustration_id) {
+        const { data: parent } = await client
+          .from('illustrations')
+          .select('id, version_group_id, version_number')
+          .eq('id', parsed.data.parent_illustration_id)
+          .eq('book_id', idParsed.data)
+          .eq('user_id', req.user!.id)
+          .maybeSingle();
+        if (!parent) {
+          res.status(404).json({ error: 'parent_not_found', message: 'Parent illustration does not belong to this book.' });
+          return;
+        }
+        versionGroupId = String(parent.version_group_id || parent.id);
+        const { data: groupRows } = await client
+          .from('illustrations')
+          .select('version_number')
+          .eq('book_id', idParsed.data)
+          .eq('version_group_id', versionGroupId)
+          .eq('user_id', req.user!.id)
+          .order('version_number', { ascending: false })
+          .limit(1);
+        nextVersion =
+          Array.isArray(groupRows) && groupRows[0]?.version_number
+            ? groupRows[0].version_number + 1
+            : 2;
+      }
+
+      const cleanBase64 = parsed.data.base64_data.replace(/^data:image\/[a-zA-Z+]+;base64,/, '');
+      const bytes = Buffer.from(cleanBase64, 'base64');
+      const liveCfg = getServerConfig();
+      const inspected = inspectImageBytes(bytes, parsed.data.mime_type, liveCfg.aiImageMaxUploadBytes);
+      if (!inspected.valid || !inspected.detectedMimeType || !inspected.widthPx || !inspected.heightPx) {
+        res.status(400).json({
+          error: 'invalid_image_file',
+          message: inspected.error ?? 'Uploaded image failed binary integrity checks.',
+        });
+        return;
+      }
+
+      const sha256Hash = computeSha256Hex(bytes);
+      const { data: hashRows } = await client
+        .from('illustrations')
+        .select('sha256_hash')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id);
+      const existingHashes = (Array.isArray(hashRows) ? hashRows : [])
+        .map((r: { sha256_hash?: string | null }) => r.sha256_hash)
+        .filter((h): h is string => Boolean(h));
+
+      const validationReport = validateIllustrationAsset({
+        mimeType: inspected.detectedMimeType,
+        widthPx: inspected.widthPx,
+        heightPx: inspected.heightPx,
+        fileSizeBytes: bytes.length,
+        sha256Hash,
+        existingHashesInBook: existingHashes,
+        placementMode: parsed.data.placement_mode,
+        trimSize: book.trim_size,
+        interiorType: book.interior_type,
+        hasCharacterRef: Boolean(parsed.data.character_ref_id),
+        hasStyleProfile: Boolean(parsed.data.style_id),
+        isAiGenerated: false,
+        maxUploadBytes: liveCfg.aiImageMaxUploadBytes,
+      });
+
+      const storagePath = buildSafeStorageObjectPath(
+        req.user!.id,
+        idParsed.data,
+        versionGroupId,
+        nextVersion,
+        inspected.detectedMimeType,
+      );
+
+      if (client.storage && typeof client.storage.from === 'function') {
+        const { error: uploadErr } = await client.storage
+          .from(liveCfg.assetsBucket)
+          .upload(storagePath, bytes, {
+            contentType: inspected.detectedMimeType,
+            upsert: false,
+          });
+        if (uploadErr) {
+          res.status(502).json({
+            error: 'storage_upload_failed',
+            message: 'Could not store illustration in private Supabase Storage.',
+          });
+          return;
+        }
+      }
+
+      const { data: created, error } = await client
+        .from('illustrations')
+        .insert({
+          book_id: idParsed.data,
+          user_id: req.user!.id,
+          plan_page_id: parsed.data.plan_page_id ?? null,
+          collection_id: parsed.data.collection_id ?? null,
+          style_id: parsed.data.style_id ?? null,
+          character_ref_id: parsed.data.character_ref_id ?? null,
+          character_key: parsed.data.character_key ?? null,
+          title: parsed.data.title,
+          prompt: parsed.data.prompt,
+          negative_prompt: parsed.data.negative_prompt,
+          provider: 'manual_upload',
+          model_name: 'human_upload',
+          asset_kind: parsed.data.asset_kind,
+          placement_mode: parsed.data.placement_mode,
+          storage_path: storagePath,
+          mime_type: inspected.detectedMimeType,
+          width_px: inspected.widthPx,
+          height_px: inspected.heightPx,
+          file_size_bytes: bytes.length,
+          resolution_dpi: validationReport.estimatedPrintDpi,
+          version_group_id: versionGroupId,
+          version_number: nextVersion,
+          parent_illustration_id: parsed.data.parent_illustration_id ?? null,
+          action_type: 'upload',
+          approval_status: 'draft',
+          is_current_approved: false,
+          provenance: 'human_created',
+          validation_report: validationReport,
+          sha256_hash: sha256Hash,
+          tags: parsed.data.tags,
+        })
+        .select('*')
+        .single();
+
+      if (error || !created) {
+        res.status(500).json({ error: 'illustration_save_failed', message: 'Could not record uploaded illustration.' });
+        return;
+      }
+
+      const [enriched] = await attachSignedUrls(client, [created]);
+      res.status(201).json({ illustration: enriched, validationReport });
+    },
+  );
+
+  // Server-side AI Image Generation (non-destructive versioned assets)
+  app.post(
+    '/api/books/:id/illustrations/generate',
+    imageGenerationLimiter,
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      if (!idParsed.success) {
+        res.status(400).json({ error: 'invalid_id', message: 'Invalid book ID.' });
+        return;
+      }
+      const parsed = illustrationGenerateRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'validation_failed',
+          message: 'Invalid illustration generation request.',
+          issues: parsed.error.flatten().fieldErrors,
+        });
+        return;
+      }
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+
+      const { data: book } = await client
+        .from('books')
+        .select('*')
+        .eq('id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+
+      if (!book) {
+        res.status(404).json({ error: 'not_found', message: 'Book not found or access denied.' });
+        return;
+      }
+
+      // Verify plan_page_id belongs to this book's plan if supplied
+      if (parsed.data.plan_page_id) {
+        const { data: plan } = await client
+          .from('book_plans')
+          .select('pages')
+          .eq('book_id', idParsed.data)
+          .eq('user_id', req.user!.id)
+          .maybeSingle();
+        const planPages: PlanPageSnapshot[] = Array.isArray(plan?.pages) ? plan.pages : [];
+        if (!planPages.some((p) => p.id === parsed.data.plan_page_id)) {
+          res.status(404).json({
+            error: 'plan_page_not_found',
+            message: 'The requested page does not belong to this book’s plan.',
+          });
+          return;
+        }
+      }
+
+      const usage = await fetchDailyImageUsage(client, req.user!.id, idParsed.data);
+      const limitCheck = evaluateImageUsageLimits(usage);
+      if (!limitCheck.allowed) {
+        res.status(429).json({
+          error: limitCheck.error,
+          message: limitCheck.message,
+          usage: { ...usage, ...limitCheck.limits },
+        });
+        return;
+      }
+
+      const adapter = getImageProvider();
+      if (!adapter.isConfigured()) {
+        res.status(503).json({
+          error: 'provider_not_configured',
+          message:
+            'No AI image provider is configured on the server (set AI_IMAGE_PROVIDER=gemini and a paid GEMINI_API_KEY / AI_IMAGE_API_KEY). Manual image upload works without any paid API.',
+        });
+        return;
+      }
+
+      // Load style profile & character reference scoped strictly to this book + user
+      let styleRow: Record<string, unknown> | null = null;
+      if (parsed.data.style_id) {
+        const { data: st } = await client
+          .from('illustration_styles')
+          .select('*')
+          .eq('id', parsed.data.style_id)
+          .eq('book_id', idParsed.data)
+          .eq('user_id', req.user!.id)
+          .maybeSingle();
+        if (!st) {
+          res.status(404).json({ error: 'style_not_found', message: 'Style profile does not belong to this book.' });
+          return;
+        }
+        styleRow = st;
+      }
+
+      let charRefRow: Record<string, unknown> | null = null;
+      if (parsed.data.character_ref_id) {
+        const { data: cr } = await client
+          .from('character_visual_references')
+          .select('*')
+          .eq('id', parsed.data.character_ref_id)
+          .eq('book_id', idParsed.data)
+          .eq('user_id', req.user!.id)
+          .maybeSingle();
+        if (!cr) {
+          res.status(404).json({ error: 'character_ref_not_found', message: 'Character reference does not belong to this book.' });
+          return;
+        }
+        charRefRow = cr;
+      }
+
+      let versionGroupId: string = crypto.randomUUID();
+      let nextVersion = 1;
+      let referenceImage: { base64Data: string; mimeType: AllowedImageMimeType } | null = null;
+      const liveCfg = getServerConfig();
+
+      if (parsed.data.parent_illustration_id) {
+        const { data: parent } = await client
+          .from('illustrations')
+          .select('*')
+          .eq('id', parsed.data.parent_illustration_id)
+          .eq('book_id', idParsed.data)
+          .eq('user_id', req.user!.id)
+          .maybeSingle();
+        if (!parent) {
+          res.status(404).json({ error: 'parent_not_found', message: 'Parent illustration does not belong to this book.' });
+          return;
+        }
+        versionGroupId = String(parent.version_group_id || parent.id);
+        const { data: groupRows } = await client
+          .from('illustrations')
+          .select('version_number')
+          .eq('book_id', idParsed.data)
+          .eq('version_group_id', versionGroupId)
+          .eq('user_id', req.user!.id)
+          .order('version_number', { ascending: false })
+          .limit(1);
+        nextVersion =
+          Array.isArray(groupRows) && groupRows[0]?.version_number
+            ? groupRows[0].version_number + 1
+            : 2;
+
+        // If this is an edit action and storage download is available, send parent image as reference
+        if (
+          parsed.data.action !== 'generate' &&
+          parsed.data.action !== 'regenerate' &&
+          parsed.data.action !== 'alternative' &&
+          typeof parent.storage_path === 'string' &&
+          client.storage &&
+          typeof client.storage.from === 'function'
+        ) {
+          try {
+            const { data: blob } = await client.storage
+              .from(liveCfg.assetsBucket)
+              .download(parent.storage_path);
+            if (blob && typeof blob.arrayBuffer === 'function') {
+              const buf = Buffer.from(await blob.arrayBuffer());
+              const check = inspectImageBytes(buf, undefined, liveCfg.aiImageMaxUploadBytes);
+              if (check.valid && check.detectedMimeType) {
+                referenceImage = {
+                  base64Data: buf.toString('base64'),
+                  mimeType: check.detectedMimeType,
+                };
+              }
+            }
+          } catch {
+            // Fall back cleanly to text-only prompt if parent bytes unavailable
+          }
+        }
+      }
+
+      const { data: hashRows } = await client
+        .from('illustrations')
+        .select('sha256_hash')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id);
+      const existingHashes = (Array.isArray(hashRows) ? hashRows : [])
+        .map((r: { sha256_hash?: string | null }) => r.sha256_hash)
+        .filter((h): h is string => Boolean(h));
+
+      try {
+        const result = await runIllustrationGeneration({
+          adapter,
+          book,
+          action: parsed.data.action,
+          placementMode: parsed.data.placement_mode,
+          aspectRatio: parsed.data.aspect_ratio,
+          imageSize: parsed.data.image_size,
+          promptSpec: parsed.data.prompt_spec,
+          customPromptOverride: parsed.data.custom_prompt_override,
+          negativePrompt: parsed.data.negative_prompt,
+          style: styleRow as Record<string, string> | null,
+          characterRef: charRefRow as Record<string, string> | null,
+          referenceImage,
+          existingHashesInBook: existingHashes,
+        });
+
+        const storagePath = buildSafeStorageObjectPath(
+          req.user!.id,
+          idParsed.data,
+          versionGroupId,
+          nextVersion,
+          result.mimeType,
+        );
+
+        if (client.storage && typeof client.storage.from === 'function') {
+          const { error: uploadErr } = await client.storage
+            .from(liveCfg.assetsBucket)
+            .upload(storagePath, result.bytes, {
+              contentType: result.mimeType,
+              upsert: false,
+            });
+          if (uploadErr) {
+            res.status(502).json({
+              error: 'storage_upload_failed',
+              message: 'Generated illustration could not be stored in private Supabase Storage.',
+            });
+            return;
+          }
+        }
+
+        const { data: genRow } = await client
+          .from('ai_generations')
+          .insert({
+            user_id: req.user!.id,
+            book_id: idParsed.data,
+            task_type: 'image_generation',
+            action_type: parsed.data.action,
+            plan_page_id: parsed.data.plan_page_id ?? null,
+            provider: result.provider,
+            model_name: result.model,
+            prompt_summary: `${parsed.data.title} (${parsed.data.action}, ${parsed.data.aspect_ratio}, ${parsed.data.image_size})`,
+            estimated_cost_usd: result.estimatedCostUsd,
+            duration_ms: result.durationMs,
+            safety_status: result.validationReport.status,
+            status: 'completed',
+            output_metadata: {
+              width_px: result.widthPx,
+              height_px: result.heightPx,
+              mime_type: result.mimeType,
+              attempts: result.attempts,
+            },
+          })
+          .select('*')
+          .single();
+
+        const { data: created, error: saveErr } = await client
+          .from('illustrations')
+          .insert({
+            book_id: idParsed.data,
+            user_id: req.user!.id,
+            plan_page_id: parsed.data.plan_page_id ?? null,
+            collection_id: parsed.data.collection_id ?? null,
+            style_id: parsed.data.style_id ?? null,
+            style_snapshot: styleRow ? { ...styleRow } : {},
+            character_ref_id: parsed.data.character_ref_id ?? null,
+            character_key: parsed.data.character_key ?? (charRefRow?.character_key as string | null) ?? null,
+            title: parsed.data.title,
+            prompt: result.composedPrompt,
+            negative_prompt: result.composedNegativePrompt,
+            prompt_spec: parsed.data.prompt_spec,
+            style_preset: String(styleRow?.name ?? ''),
+            provider: result.provider,
+            model_name: result.model,
+            asset_kind: parsed.data.asset_kind,
+            placement_mode: parsed.data.placement_mode,
+            aspect_ratio: parsed.data.aspect_ratio,
+            image_size: parsed.data.image_size,
+            storage_path: storagePath,
+            mime_type: result.mimeType,
+            width_px: result.widthPx,
+            height_px: result.heightPx,
+            file_size_bytes: result.fileSizeBytes,
+            resolution_dpi: result.validationReport.estimatedPrintDpi,
+            estimated_cost_usd: result.estimatedCostUsd,
+            version_group_id: versionGroupId,
+            version_number: nextVersion,
+            parent_illustration_id: parsed.data.parent_illustration_id ?? null,
+            action_type: parsed.data.action,
+            approval_status: 'draft',
+            is_current_approved: false,
+            provenance: 'ai_generated',
+            validation_report: result.validationReport,
+            sha256_hash: result.sha256Hash,
+            generation_id: genRow?.id ?? null,
+            tags: parsed.data.tags,
+          })
+          .select('*')
+          .single();
+
+        if (saveErr || !created) {
+          res.status(500).json({ error: 'illustration_save_failed', message: 'Generated image metadata could not be saved.' });
+          return;
+        }
+
+        const [enriched] = await attachSignedUrls(client, [created]);
+        res.status(201).json({
+          illustration: enriched,
+          generation: genRow ?? null,
+          validationReport: result.validationReport,
+        });
+      } catch (err) {
+        const provErr =
+          err instanceof ImageProviderError
+            ? err
+            : new ImageProviderError(
+                'provider_unavailable',
+                'The AI image provider encountered an unexpected error.',
+                502,
+              );
+
+        await client.from('ai_generations').insert({
+          user_id: req.user!.id,
+          book_id: idParsed.data,
+          task_type: 'image_generation',
+          action_type: parsed.data.action,
+          plan_page_id: parsed.data.plan_page_id ?? null,
+          provider: adapter.name,
+          model_name: adapter.model,
+          prompt_summary: `Failed: ${parsed.data.title} (${parsed.data.action})`,
+          safety_status: 'pending',
+          status: 'failed',
+          error_code: provErr.code,
+          error_message: provErr.message,
+        });
+
+        res.status(provErr.statusCode).json({ error: provErr.code, message: provErr.message });
+      }
+    },
+  );
+
+  // Approve / Attach to Page / Reject / In Review
+  app.post(
+    '/api/books/:id/illustrations/:illustrationId/status',
+    writeLimiter,
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const illParsed = uuidParamSchema.safeParse(req.params.illustrationId);
+      if (!idParsed.success || !illParsed.success) {
+        res.status(400).json({ error: 'invalid_id' });
+        return;
+      }
+      const parsed = illustrationStatusActionSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
+        return;
+      }
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+      const { data: book } = await client
+        .from('books')
+        .select('*')
+        .eq('id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+      if (!book) {
+        res.status(404).json({ error: 'not_found', message: 'Book not found or access denied.' });
+        return;
+      }
+
+      const { data: ill } = await client
+        .from('illustrations')
+        .select('*')
+        .eq('id', illParsed.data)
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+      if (!ill) {
+        res.status(404).json({ error: 'not_found', message: 'Illustration not found or access denied.' });
+        return;
+      }
+
+      if (parsed.data.action === 'reject' || parsed.data.action === 'in_review') {
+        const nextStatus = parsed.data.action === 'reject' ? 'rejected' : 'in_review';
+        const { data: updated, error } = await client
+          .from('illustrations')
+          .update({ approval_status: nextStatus, is_current_approved: false })
+          .eq('id', ill.id)
+          .eq('book_id', idParsed.data)
+          .eq('user_id', req.user!.id)
+          .select('*')
+          .single();
+        if (error || !updated) {
+          res.status(500).json({ error: 'update_failed' });
+          return;
+        }
+        res.json({ illustration: updated });
+        return;
+      }
+
+      // Hard QC errors always block approval
+      if ((ill.validation_report?.errorCount ?? 0) > 0) {
+        res.status(422).json({
+          error: 'image_qc_failed',
+          message: 'This illustration has unresolved technical QC errors and cannot be approved.',
+          validationReport: ill.validation_report,
+        });
+        return;
+      }
+
+      const targetPlanPageId = parsed.data.plan_page_id ?? ill.plan_page_id ?? null;
+      const placementMode = parsed.data.placement_mode ?? ill.placement_mode ?? 'half_page';
+      let pageNumber = 1;
+      let pageTitle = ill.title;
+
+      if (targetPlanPageId) {
+        const { data: plan } = await client
+          .from('book_plans')
+          .select('pages')
+          .eq('book_id', idParsed.data)
+          .eq('user_id', req.user!.id)
+          .maybeSingle();
+        const planPage = (Array.isArray(plan?.pages) ? plan.pages : []).find(
+          (p: PlanPageSnapshot) => p.id === targetPlanPageId,
+        );
+        if (!planPage) {
+          res.status(404).json({
+            error: 'plan_page_not_found',
+            message: 'The requested page does not belong to this book’s plan.',
+          });
+          return;
+        }
+        pageNumber = planPage.page_number;
+        pageTitle = planPage.title || ill.title;
+      }
+
+      const marginIn = Math.max(0.5, getGutterMarginIn(book.target_page_count));
+      const element = convertIllustrationToPageElement({
+        title: ill.title,
+        trimSize: book.trim_size,
+        bleedConfig: book.bleed_config === 'bleed' ? 'bleed' : 'no_bleed',
+        marginIn,
+        placementMode,
+        widthPx: typeof ill.width_px === 'number' ? ill.width_px : null,
+        heightPx: typeof ill.height_px === 'number' ? ill.height_px : null,
+      });
+
+      const { data: rpcResult, error: rpcError } = await client.rpc('accept_illustration_to_page', {
+        p_book_id: idParsed.data,
+        p_illustration_id: ill.id,
+        p_plan_page_id: targetPlanPageId,
+        p_page_number: pageNumber,
+        p_page_title: pageTitle,
+        p_placement_mode: placementMode,
+        p_element: targetPlanPageId ? element : null,
+      });
+
+      if (rpcError || !rpcResult) {
+        res.status(500).json({ error: 'approve_failed', message: rpcError?.message || 'Could not approve illustration.' });
+        return;
+      }
+
+      res.json(rpcResult);
+    },
+  );
+
+  // Short-lived private signed URL lookup
+  app.post(
+    '/api/books/:id/illustrations/:illustrationId/signed-url',
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const illParsed = uuidParamSchema.safeParse(req.params.illustrationId);
+      if (!idParsed.success || !illParsed.success) {
+        res.status(400).json({ error: 'invalid_id' });
+        return;
+      }
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+      const { data: ill } = await client
+        .from('illustrations')
+        .select('id, storage_path')
+        .eq('id', illParsed.data)
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+      if (!ill) {
+        res.status(404).json({ error: 'not_found' });
+        return;
+      }
+      const { data, error } = await client.storage
+        .from(getServerConfig().assetsBucket)
+        .createSignedUrl(ill.storage_path, 3600);
+      if (error || !data?.signedUrl) {
+        res.status(502).json({ error: 'signed_url_failed', message: 'Could not generate signed URL.' });
+        return;
+      }
+      res.json({ signedUrl: data.signedUrl, expiresInSeconds: 3600 });
+    },
+  );
+
+  // Safe delete — refuses to delete approved assets
+  app.delete(
+    '/api/books/:id/illustrations/:illustrationId',
+    writeLimiter,
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const illParsed = uuidParamSchema.safeParse(req.params.illustrationId);
+      if (!idParsed.success || !illParsed.success) {
+        res.status(400).json({ error: 'invalid_id' });
+        return;
+      }
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+      const { data: ill } = await client
+        .from('illustrations')
+        .select('id, storage_path, approval_status, is_current_approved')
+        .eq('id', illParsed.data)
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+      if (!ill) {
+        res.status(404).json({ error: 'not_found' });
+        return;
+      }
+      if (ill.approval_status === 'approved' || ill.is_current_approved) {
+        res.status(409).json({
+          error: 'cannot_delete_approved',
+          message: 'Approved illustrations cannot be deleted directly. Reject or supersede with a new version first.',
+        });
+        return;
+      }
+      const { error } = await client
+        .from('illustrations')
+        .delete()
+        .eq('id', ill.id)
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id);
+      if (error) {
+        res.status(500).json({ error: 'delete_failed' });
+        return;
+      }
+      if (client.storage && typeof client.storage.from === 'function' && ill.storage_path) {
+        await client.storage.from(getServerConfig().assetsBucket).remove([ill.storage_path]).catch(() => undefined);
+      }
+      res.json({ ok: true });
+    },
+  );
+
+  app.get('/api/books/:id/illustrations/usage', auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data: ownedBook } = await client
+      .from('books')
+      .select('id')
+      .eq('id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+    if (!ownedBook) {
+      res.status(404).json({ error: 'not_found' });
+      return;
+    }
+    const [usage, { data: history }] = await Promise.all([
+      fetchDailyImageUsage(client, req.user!.id, idParsed.data),
+      client
+        .from('ai_generations')
+        .select('*')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .order('created_at', { ascending: false })
+        .limit(50),
+    ]);
+    const imageHistory = (Array.isArray(history) ? history : []).filter(
+      (r: { task_type?: string }) => r.task_type === 'image_generation',
+    );
+    const limitStatus = evaluateImageUsageLimits(usage);
+    res.json({
+      usage: { ...usage, ...limitStatus.limits },
+      provider: getImageProviderDescriptor(),
+      history: imageHistory,
+    });
   });
 
   app.use('/api', (_req, res) => {

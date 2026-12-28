@@ -44,3 +44,21 @@ export {
   writerToneEnum,
   writerValidateSchema,
 } from '../shared/writerSchemas.ts';
+
+export {
+  ALLOWED_IMAGE_MIME_TYPES,
+  characterVisualRefInputSchema,
+  illustrationActionEnum,
+  illustrationAspectRatioEnum,
+  illustrationAssetKindEnum,
+  illustrationCollectionSchema,
+  illustrationComplexityEnum,
+  illustrationGenerateActionEnum,
+  illustrationGenerateRequestSchema,
+  illustrationPlacementModeEnum,
+  illustrationPromptSpecSchema,
+  illustrationSizeEnum,
+  illustrationStatusActionSchema,
+  illustrationStyleInputSchema,
+  illustrationUploadRequestSchema,
+} from '../shared/illustrationSchemas.ts';

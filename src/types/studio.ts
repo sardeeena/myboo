@@ -127,11 +127,11 @@ export interface ServerConfigStatus {
     configured: boolean;
     hasUrl: boolean;
     hasAnonKey: boolean;
-    hasServiceRoleKey: boolean;
     publicUrl: string | null;
     publicAnonKey: string | null;
     assetsBucket: string;
     exportsBucket: string;
+    authModel?: 'user_jwt_rls';
   };
   providers: {
     text: {
@@ -149,8 +149,29 @@ export interface ServerConfigStatus {
     };
     image: {
       provider: string;
+      model?: string;
       configured: boolean;
       costNotice: string;
+      pricingConfigured?: boolean;
+      licensingNotice?: string;
+      capabilities?: {
+        generate: boolean;
+        editFromReference: boolean;
+        aspectRatios: string[];
+        sizes: string[];
+        supportsNegativeInstructions: boolean;
+        supportsTransparentBackground: boolean;
+        supportsStyleProfile: boolean;
+        supportsSeed: boolean;
+      };
+      limits?: {
+        maxImagesPerUserDay: number;
+        maxImagesPerBookDay: number;
+        maxDailyImageCostUsd: number;
+        maxUploadBytes: number;
+        timeoutMs: number;
+        maxRetries: number;
+      };
     };
   };
   environment: string;
@@ -241,15 +262,21 @@ export const NAV_MODULES: NavModuleMeta[] = [
     label: 'Illustration Lab',
     group: 'workflow',
     phase: 5,
-    status: 'planned',
+    status: 'active',
     summary:
-      'Generate, review, and organize standalone character sheets and illustrations — never full flat book pages.',
-    tables: ['characters', 'illustrations', 'ai_generations'],
+      'Generate, upload, review, version, and organize standalone character sheets and illustrations — never full flat book pages.',
+    tables: [
+      'illustrations',
+      'illustration_collections',
+      'illustration_styles',
+      'character_visual_references',
+      'ai_generations',
+    ],
     capabilities: [
-      'Character consistency sheets and visual trait definitions',
-      'Configurable image provider adapter with explicit cost notices',
-      'Approve, reject, or regenerate individual illustration assets',
-      'Private Supabase Storage storage scoped per user and book',
+      'Versioned character visual references linked to the Continuity Bible',
+      'Configurable paid server-side image provider adapter with explicit cost notices',
+      'Secure manual PNG/JPEG/WebP upload with signature, dimension, and DPI checks',
+      'Non-destructive versioning, side-by-side compare, and safe delete protections',
     ],
   },
   {

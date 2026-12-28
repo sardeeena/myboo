@@ -25,6 +25,10 @@ Workflow stages: **Research → Plan → Write → Illustrate → Design → Val
   - `server/providers.ts`: Provider-independent `TextProviderAdapter` with `GeminiTextProviderAdapter` using `@google/genai` `ai.interactions.create` (`store: false`, structured JSON schema, default `gemini-helium` with deprecated-model guard).
   - `shared/writerSchemas.ts` & `shared/contentSafety.ts`: Shared Zod schemas, Flesch-Kincaid reading metrics, children's content safety validator (hard errors block acceptance; honest human-review / fact-check disclaimers), and deterministic KDP-margin-aware `convertWriterContentToPageElements`.
   - `server/writerService.ts` & `src/modules/AIWriterView.tsx`: Server-enforced approval gate, page/section membership verification, Continuity Bible prompt injection, immutable versioned drafts (`writer_drafts`), controlled sequential section batching (max 5 pages), usage/spending/rate limits, and atomic `accept_writer_draft_to_page` sync into `book_pages` + `page_elements`.
+- **Phase 5 — Illustration Lab**:
+  - `server/providers.ts`: Provider-independent `ImageProviderAdapter` with `GeminiImageProviderAdapter` (Interactions API, `store: false`, bounded retries, binary response verification) and `UnconfiguredImageProviderAdapter`.
+  - `shared/illustrationSchemas.ts` & `shared/illustrationQc.ts`: Zod schemas, 7 curated style presets, structured prompt composer, pure binary PNG/JPEG/WebP magic-byte & dimension inspector, automated technical QC separated from subjective human review, and deterministic KDP bleed/margin-aware `convertIllustrationToPageElement` (`z_index: 0` behind text).
+  - `server/illustrationService.ts` & `src/modules/IllustrationLabView.tsx`: Safe UUID-scoped Storage paths, SHA-256 duplicate checks, daily image/cost limits, non-destructive asset versioning with frozen `style_snapshot`, versioned character visual references linked to the Continuity Bible, side-by-side comparison, private signed URLs, and safe delete protections (refuses approved assets).
 
 ## Migrations
 
@@ -32,10 +36,11 @@ Workflow stages: **Research → Plan → Write → Illustrate → Design → Val
 2. `supabase/migrations/0002_hardening_and_phase2.sql` — cross-user FKs, archive status preservation, atomic RPCs, activities.
 3. `supabase/migrations/0003_integrity_storage_and_phase3.sql` — cross-book composite FKs, `owns_book_storage_path`, atomic `update_book_with_project`, immutable v2 `project_versions`, `research_collections`, extended `research_records`, `book_plans`, `book_plan_approvals`, and `transition_book_plan_approval`.
 4. `supabase/migrations/0004_phase4_ai_writer.sql` — `book_pages.plan_page_id`, extended append-only `ai_generations` ledger, `book_continuity`, immutable `writer_drafts`, and atomic `accept_writer_draft_to_page` RPC.
+5. `supabase/migrations/0005_phase5_illustration_lab.sql` — `illustration_collections`, `illustration_styles`, immutable versioned `character_visual_references`, extended `illustrations` with safe DELETE policy, and atomic `approve_character_reference` / `accept_illustration_to_page` RPCs.
 
 ## Security Model
 
-1. **Secrets**: `SUPABASE_SERVICE_ROLE_KEY`, `GEMINI_API_KEY`, and `AI_IMAGE_API_KEY` stay strictly server-side via `process.env`. Only `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` are exposed to the browser.
-2. **Express-Routed Cloud Writes**: Authenticated cloud mutations route through `/api/*` with Bearer JWT verification, shared Zod validation, origin-scoped CORS, and rate limiting before invoking `SECURITY INVOKER` Postgres RPCs.
-3. **Database & Storage Isolation**: All 20 public tables enforce owner-scoped RLS and composite FKs. Private Storage buckets (`book-assets`, `book-exports`) validate both `{auth.uid()}` and `{book_id}` ownership via `public.owns_book_storage_path(name)`.
-4. **Honest Local Development Mode**: When Supabase credentials are absent, data stays in browser `localStorage` with clear labeling so users never mistake local testing for cloud sync.
+1. **Secrets & Auth Model**: MyBoo authenticates strictly via user-scoped Supabase JWTs + PostgreSQL RLS (`authModel: 'user_jwt_rls'`); unused service-role credentials have been removed. `GEMINI_API_KEY` and `AI_IMAGE_API_KEY` stay strictly server-side via `process.env`. Only `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` are exposed to the browser.
+2. **Express-Routed Cloud Writes**: Authenticated cloud mutations route through `/api/*` with Bearer JWT verification, shared Zod validation, origin-scoped CORS, scoped body limits (`2mb` global, `22mb` only on `/api/books/:id/illustrations/upload`), and rate limiting before invoking `SECURITY INVOKER` Postgres RPCs.
+3. **Database & Storage Isolation**: All 23 public tables enforce owner-scoped RLS and composite FKs. Private Storage buckets (`book-assets`, `book-exports`) validate both `{auth.uid()}` and `{book_id}` ownership via `public.owns_book_storage_path(name)`.
+4. **Honest Local Development Mode**: When Supabase credentials are absent, data stays in browser `localStorage` with clear labeling so users never mistake local testing for cloud sync. AI image generation is never faked.

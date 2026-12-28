@@ -148,17 +148,18 @@ export function SettingsView() {
             <ol className="list-decimal list-inside text-sm text-ink-secondary space-y-1.5 leading-relaxed">
               <li>Create a dedicated Supabase project for MyBoo Book Studio.</li>
               <li>
-                Run <span className="font-mono text-xs">supabase/migrations/0001_initial_schema.sql</span>{' '}
-                in the Supabase SQL Editor to create all 14 tables, RLS policies, and private buckets.
+                Run migrations <span className="font-mono text-xs">0001</span> through{' '}
+                <span className="font-mono text-xs">0005</span> in order inside the Supabase SQL
+                Editor to create all tables, RLS policies, and private buckets.
               </li>
               <li>
                 Add <span className="font-mono text-xs">VITE_SUPABASE_URL</span>,{' '}
                 <span className="font-mono text-xs">VITE_SUPABASE_ANON_KEY</span>,{' '}
                 <span className="font-mono text-xs">SUPABASE_URL</span>, and{' '}
-                <span className="font-mono text-xs">SUPABASE_ANON_KEY</span> to your server environment
-                (see <span className="font-mono text-xs">.env.example</span>).
+                <span className="font-mono text-xs">SUPABASE_ANON_KEY</span> to your environment
+                (see <span className="font-mono text-xs">.env.example</span>). All writes run with
+                user-scoped JWTs and RLS — no service-role key is required.
               </li>
-              <li>Keep <span className="font-mono text-xs">SUPABASE_SERVICE_ROLE_KEY</span> server-side only.</li>
             </ol>
           </div>
         ) : user ? (
@@ -287,7 +288,7 @@ export function SettingsView() {
               <p className="text-sm font-semibold text-ink">
                 Text generation ({configStatus?.providers.text.provider ?? 'gemini'} ·{' '}
                 <span className="font-mono text-xs font-normal">
-                  {configStatus?.providers.text.model ?? 'gemini-2.5-flash'}
+                  {configStatus?.providers.text.model ?? 'gemini-helium'}
                 </span>
                 )
               </p>
@@ -308,11 +309,17 @@ export function SettingsView() {
           <div className="py-4 flex flex-col sm:flex-row sm:items-start justify-between gap-2">
             <div>
               <p className="text-sm font-semibold text-ink">
-                Image generation ({configStatus?.providers.image.provider ?? 'unconfigured'})
+                Image generation ({configStatus?.providers.image.provider ?? 'unconfigured'}
+                {configStatus?.providers.image.model ? (
+                  <>
+                    {' '}· <span className="font-mono text-xs font-normal">{configStatus.providers.image.model}</span>
+                  </>
+                ) : null}
+                )
               </p>
               <p className="text-xs text-ink-muted mt-1">
                 {configStatus?.providers.image.costNotice ??
-                  'Configured via server-side AI_IMAGE_PROVIDER and AI_IMAGE_API_KEY.'}
+                  'Configured via server-side AI_IMAGE_PROVIDER and AI_IMAGE_API_KEY (or GEMINI_API_KEY when AI_IMAGE_PROVIDER=gemini).'}
               </p>
             </div>
             <span

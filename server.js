@@ -5,9 +5,10 @@ import fs from "fs";
 import { fileURLToPath } from "url";
 
 // server/app.ts
+import crypto2 from "node:crypto";
 import express from "express";
 import { rateLimit } from "express-rate-limit";
-import { z as z3 } from "zod";
+import { z as z4 } from "zod";
 
 // server/config.ts
 import "dotenv/config";
@@ -19,9 +20,16 @@ var DEPRECATED_GEMINI_MODELS = /* @__PURE__ */ new Set([
   "gemini-2.0-pro",
   "gemini-2.0-flash-thinking"
 ]);
+var DEFAULT_GEMINI_TEXT_MODEL = "gemini-helium";
+var DEFAULT_GEMINI_IMAGE_MODEL = "gemini-3.1-flash-lite-image";
 function parsePositiveInt(raw, fallback) {
   const n = Number(raw);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+function parseNonNegativeInt(raw, fallback, max = 5) {
+  if (raw === void 0 || raw.trim() === "") return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.min(max, Math.floor(n)) : fallback;
 }
 function parseOptionalRate(raw) {
   if (!raw || raw.trim() === "") return null;
@@ -31,33 +39,51 @@ function parseOptionalRate(raw) {
 function resolveSafeTextModel(raw) {
   const trimmed = (raw ?? "").trim();
   if (!trimmed || DEPRECATED_GEMINI_MODELS.has(trimmed)) {
-    return "gemini-helium";
+    return DEFAULT_GEMINI_TEXT_MODEL;
+  }
+  return trimmed;
+}
+function resolveSafeImageModel(raw) {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed || DEPRECATED_GEMINI_MODELS.has(trimmed)) {
+    return DEFAULT_GEMINI_IMAGE_MODEL;
   }
   return trimmed;
 }
 function getServerConfig() {
   const portRaw = Number(process.env.PORT ?? 3e3);
   const maxCostRaw = Number(process.env.AI_MAX_DAILY_COST_USD ?? 5);
+  const maxImgCostRaw = Number(process.env.AI_MAX_DAILY_IMAGE_COST_USD ?? 10);
+  const imageProvider = (process.env.AI_IMAGE_PROVIDER || "unconfigured").trim().toLowerCase();
+  const explicitImageKey = (process.env.AI_IMAGE_API_KEY || "").trim();
+  const geminiApiKey = (process.env.GEMINI_API_KEY || "").trim();
   return {
     port: Number.isFinite(portRaw) && portRaw > 0 ? portRaw : 3e3,
     nodeEnv: process.env.NODE_ENV ?? "development",
     appUrl: process.env.APP_URL ?? "",
     supabaseUrl: process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "",
     supabaseAnonKey: process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || "",
-    supabaseServiceRoleKey: process.env.SUPABASE_SERVICE_ROLE_KEY || "",
     assetsBucket: process.env.SUPABASE_ASSETS_BUCKET || "book-assets",
     exportsBucket: process.env.SUPABASE_EXPORTS_BUCKET || "book-exports",
-    geminiApiKey: process.env.GEMINI_API_KEY || "",
+    geminiApiKey,
     aiTextProvider: (process.env.AI_TEXT_PROVIDER || "gemini").toLowerCase(),
     aiTextModel: resolveSafeTextModel(process.env.AI_TEXT_MODEL),
-    aiImageProvider: (process.env.AI_IMAGE_PROVIDER || "unconfigured").toLowerCase(),
-    aiImageApiKey: process.env.AI_IMAGE_API_KEY || "",
+    aiImageProvider: imageProvider,
+    aiImageModel: resolveSafeImageModel(process.env.AI_IMAGE_MODEL),
+    aiImageApiKey: explicitImageKey || (imageProvider === "gemini" ? geminiApiKey : ""),
     aiMaxGenerationsPerUserDay: parsePositiveInt(process.env.AI_MAX_GENERATIONS_PER_USER_DAY, 120),
     aiMaxGenerationsPerBookDay: parsePositiveInt(process.env.AI_MAX_GENERATIONS_PER_BOOK_DAY, 50),
     aiMaxDailyCostUsd: Number.isFinite(maxCostRaw) && maxCostRaw >= 0 ? maxCostRaw : 5,
     aiInputCostPer1kUsd: parseOptionalRate(process.env.AI_INPUT_COST_PER_1K_USD),
     aiOutputCostPer1kUsd: parseOptionalRate(process.env.AI_OUTPUT_COST_PER_1K_USD),
-    aiRequestTimeoutMs: parsePositiveInt(process.env.AI_REQUEST_TIMEOUT_MS, 45e3)
+    aiRequestTimeoutMs: parsePositiveInt(process.env.AI_REQUEST_TIMEOUT_MS, 45e3),
+    aiMaxImagesPerUserDay: parsePositiveInt(process.env.AI_MAX_IMAGES_PER_USER_DAY, 60),
+    aiMaxImagesPerBookDay: parsePositiveInt(process.env.AI_MAX_IMAGES_PER_BOOK_DAY, 30),
+    aiMaxDailyImageCostUsd: Number.isFinite(maxImgCostRaw) && maxImgCostRaw >= 0 ? maxImgCostRaw : 10,
+    aiImageCostPerImageUsd: parseOptionalRate(process.env.AI_IMAGE_COST_PER_IMAGE_USD),
+    aiImageTimeoutMs: parsePositiveInt(process.env.AI_IMAGE_TIMEOUT_MS, 9e4),
+    aiImageMaxRetries: parseNonNegativeInt(process.env.AI_IMAGE_MAX_RETRIES, 1, 3),
+    aiImageMaxUploadBytes: parsePositiveInt(process.env.AI_IMAGE_MAX_UPLOAD_BYTES, 15 * 1024 * 1024)
   };
 }
 function isValidSupabaseUrl(raw) {
@@ -69,23 +95,53 @@ function isValidSupabaseUrl(raw) {
     return false;
   }
 }
+function getImageCapabilitiesForModel(provider, model) {
+  if (provider !== "gemini") {
+    return {
+      generate: false,
+      editFromReference: false,
+      aspectRatios: ["1:1", "3:4", "4:3", "16:9"],
+      sizes: ["1K"],
+      supportsNegativeInstructions: false,
+      supportsTransparentBackground: false,
+      supportsStyleProfile: true,
+      supportsSeed: false
+    };
+  }
+  const isNanoBanana3 = model === "gemini-nano-banana-3";
+  const isProImage = model === "gemini-3-pro-image";
+  return {
+    generate: true,
+    editFromReference: true,
+    aspectRatios: isNanoBanana3 ? ["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"] : ["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9"],
+    sizes: isNanoBanana3 || isProImage ? ["1K", "2K", "4K"] : ["1K"],
+    // Gemini image models accept negative constraints as prompt instructions rather than a dedicated field
+    supportsNegativeInstructions: true,
+    // Transparent PNG output requires v1beta + @google/genai >= 3.8.0; disabled honestly on 2.x SDK
+    supportsTransparentBackground: false,
+    supportsStyleProfile: true,
+    supportsSeed: false
+  };
+}
 function buildPublicStatus(cfg) {
   const hasUrl = isValidSupabaseUrl(cfg.supabaseUrl);
   const hasAnonKey = Boolean(cfg.supabaseAnonKey && cfg.supabaseAnonKey.trim().length > 10);
   const configured = hasUrl && hasAnonKey;
   const pricingConfigured = cfg.aiInputCostPer1kUsd !== null && cfg.aiOutputCostPer1kUsd !== null;
+  const imagePricingConfigured = cfg.aiImageCostPerImageUsd !== null;
+  const imageConfigured = cfg.aiImageProvider === "gemini" && Boolean(cfg.aiImageApiKey && cfg.aiImageApiKey.trim().length > 0);
   return {
     mode: configured ? "supabase" : "local_dev",
     supabase: {
       configured,
       hasUrl,
       hasAnonKey,
-      hasServiceRoleKey: Boolean(cfg.supabaseServiceRoleKey.trim().length > 10),
       // Safe public client credentials only (anon key is designed for browser + RLS).
       publicUrl: configured ? cfg.supabaseUrl : null,
       publicAnonKey: configured ? cfg.supabaseAnonKey : null,
       assetsBucket: cfg.assetsBucket,
-      exportsBucket: cfg.exportsBucket
+      exportsBucket: cfg.exportsBucket,
+      authModel: "user_jwt_rls"
     },
     providers: {
       text: {
@@ -102,8 +158,20 @@ function buildPublicStatus(cfg) {
       },
       image: {
         provider: cfg.aiImageProvider,
-        configured: cfg.aiImageProvider !== "unconfigured" && Boolean(cfg.aiImageApiKey),
-        costNotice: "Image generation is never assumed free. Configure a paid provider key on the server before enabling Phase 5."
+        model: cfg.aiImageModel,
+        configured: imageConfigured,
+        pricingConfigured: imagePricingConfigured,
+        costNotice: cfg.aiImageProvider === "gemini" ? "Gemini image generation (Nano Banana / gemini-3.1-flash-lite-image / gemini-nano-banana-3) requires a PAID API key and incurs billing charges. Never assume image generation is free." : "No AI image provider is enabled (AI_IMAGE_PROVIDER=unconfigured). Manual image upload and asset management work without any paid API.",
+        licensingNotice: "Automated checks cannot guarantee copyright originality, commercial licensing, or legal clearance. Review your image provider\u2019s current commercial-use terms before publishing.",
+        capabilities: getImageCapabilitiesForModel(cfg.aiImageProvider, cfg.aiImageModel),
+        limits: {
+          maxImagesPerUserDay: cfg.aiMaxImagesPerUserDay,
+          maxImagesPerBookDay: cfg.aiMaxImagesPerBookDay,
+          maxDailyImageCostUsd: cfg.aiMaxDailyImageCostUsd,
+          maxUploadBytes: cfg.aiImageMaxUploadBytes,
+          timeoutMs: cfg.aiImageTimeoutMs,
+          maxRetries: cfg.aiImageMaxRetries
+        }
       }
     },
     environment: cfg.nodeEnv === "production" ? "production" : "development"
@@ -850,10 +918,10 @@ function convertWriterContentToPageElements(content, trimSize, marginIn = 0.625)
   const maxY = pt(pageH - marginIn);
   const elements = [];
   let cursorY = pt(marginIn);
-  let z4 = 0;
+  let z5 = 0;
   elements.push({
     element_type: "heading",
-    z_index: z4++,
+    z_index: z5++,
     x: startX,
     y: cursorY,
     width: usableW,
@@ -874,7 +942,7 @@ function convertWriterContentToPageElements(content, trimSize, marginIn = 0.625)
     const yPos = Math.min(cursorY, Math.max(pt(marginIn), maxY - height));
     elements.push({
       element_type: BLOCK_TYPE_TO_ELEMENT[block.type],
-      z_index: z4++,
+      z_index: z5++,
       x: startX,
       y: yPos,
       width: usableW,
@@ -899,7 +967,7 @@ function convertWriterContentToPageElements(content, trimSize, marginIn = 0.625)
     const yPos = Math.min(cursorY, Math.max(pt(marginIn), maxY - height));
     elements.push({
       element_type: "answer_area",
-      z_index: z4++,
+      z_index: z5++,
       x: startX,
       y: yPos,
       width: usableW,
@@ -915,12 +983,457 @@ function convertWriterContentToPageElements(content, trimSize, marginIn = 0.625)
   return elements;
 }
 
+// shared/illustrationSchemas.ts
+import { z as z3 } from "zod";
+var illustrationAssetKindEnum = z3.enum([
+  "page_illustration",
+  "character_reference",
+  "scene",
+  "background",
+  "decorative"
+]);
+var illustrationPlacementModeEnum = z3.enum([
+  "full_page",
+  "half_page",
+  "decorative",
+  "background",
+  "character_spot"
+]);
+var illustrationActionEnum = z3.enum([
+  "upload",
+  "generate",
+  "regenerate",
+  "alternative",
+  "change_style",
+  "change_background",
+  "change_composition",
+  "change_pose",
+  "adjust_colors",
+  "simplify_details",
+  "restore"
+]);
+var illustrationGenerateActionEnum = z3.enum([
+  "generate",
+  "regenerate",
+  "alternative",
+  "change_style",
+  "change_background",
+  "change_composition",
+  "change_pose",
+  "adjust_colors",
+  "simplify_details"
+]);
+var illustrationAspectRatioEnum = z3.enum([
+  "1:1",
+  "2:3",
+  "3:2",
+  "3:4",
+  "4:3",
+  "4:5",
+  "5:4",
+  "9:16",
+  "16:9",
+  "21:9"
+]);
+var illustrationSizeEnum = z3.enum(["1K", "2K", "4K"]);
+var illustrationComplexityEnum = z3.enum(["simple", "balanced", "detailed"]);
+var ALLOWED_IMAGE_MIME_TYPES = [
+  "image/png",
+  "image/jpeg",
+  "image/webp"
+];
+var illustrationCollectionSchema = z3.object({
+  name: z3.string().trim().min(1, "Collection name is required").max(120),
+  description: z3.string().trim().max(600).optional().default("")
+}).strict();
+var illustrationStyleInputSchema = z3.object({
+  name: z3.string().trim().min(1, "Style name is required").max(120),
+  preset_key: z3.string().trim().max(60).optional().default("custom"),
+  color_palette: z3.string().trim().max(400).optional().default(""),
+  line_weight: z3.string().trim().max(120).optional().default("medium"),
+  texture: z3.string().trim().max(240).optional().default(""),
+  shading: z3.string().trim().max(240).optional().default(""),
+  background_treatment: z3.string().trim().max(300).optional().default(""),
+  complexity: illustrationComplexityEnum.optional().default("balanced"),
+  intended_age_group: z3.string().trim().max(60).optional().default(""),
+  consistency_instructions: z3.string().trim().max(1e3).optional().default(""),
+  is_default: z3.boolean().optional().default(false)
+}).strict();
+var characterVisualRefInputSchema = z3.object({
+  character_key: z3.string().trim().min(1).max(120),
+  character_id: z3.string().uuid().optional().nullable(),
+  name: z3.string().trim().min(1, "Character name is required").max(120),
+  description: z3.string().trim().max(1e3).optional().default(""),
+  physical_appearance: z3.string().trim().max(800).optional().default(""),
+  clothing: z3.string().trim().max(500).optional().default(""),
+  colors: z3.string().trim().max(400).optional().default(""),
+  accessories: z3.string().trim().max(400).optional().default(""),
+  personality: z3.string().trim().max(400).optional().default(""),
+  visual_prompt: z3.string().trim().max(1200).optional().default(""),
+  reference_storage_path: z3.string().trim().max(500).optional().nullable(),
+  reference_illustration_id: z3.string().uuid().optional().nullable(),
+  parent_ref_id: z3.string().uuid().optional().nullable()
+}).strict();
+var illustrationPromptSpecSchema = z3.object({
+  subject: z3.string().trim().min(1, "Subject is required").max(500),
+  scene: z3.string().trim().max(500).optional().default(""),
+  action: z3.string().trim().max(400).optional().default(""),
+  composition: z3.string().trim().max(300).optional().default(""),
+  camera_angle: z3.string().trim().max(200).optional().default(""),
+  environment: z3.string().trim().max(400).optional().default(""),
+  palette: z3.string().trim().max(300).optional().default(""),
+  lighting: z3.string().trim().max(240).optional().default(""),
+  background: z3.string().trim().max(300).optional().default("clean uncluttered background"),
+  placement_notes: z3.string().trim().max(300).optional().default(""),
+  extra_instructions: z3.string().trim().max(800).optional().default("")
+}).strict();
+var illustrationGenerateRequestSchema = z3.object({
+  title: z3.string().trim().min(1, "Title is required").max(160),
+  action: illustrationGenerateActionEnum.default("generate"),
+  asset_kind: illustrationAssetKindEnum.default("page_illustration"),
+  placement_mode: illustrationPlacementModeEnum.default("half_page"),
+  plan_page_id: z3.string().trim().max(120).optional().nullable(),
+  collection_id: z3.string().uuid().optional().nullable(),
+  style_id: z3.string().uuid().optional().nullable(),
+  character_ref_id: z3.string().uuid().optional().nullable(),
+  character_key: z3.string().trim().max(120).optional().nullable(),
+  parent_illustration_id: z3.string().uuid().optional().nullable(),
+  aspect_ratio: illustrationAspectRatioEnum.default("1:1"),
+  image_size: illustrationSizeEnum.default("1K"),
+  prompt_spec: illustrationPromptSpecSchema,
+  custom_prompt_override: z3.string().trim().max(3500).optional().default(""),
+  negative_prompt: z3.string().trim().max(800).optional().default(""),
+  tags: z3.array(z3.string().trim().min(1).max(40)).max(15).optional().default([]),
+  is_black_and_white_book: z3.boolean().optional()
+}).strict();
+var illustrationUploadRequestSchema = z3.object({
+  title: z3.string().trim().min(1, "Title is required").max(160),
+  asset_kind: illustrationAssetKindEnum.default("page_illustration"),
+  placement_mode: illustrationPlacementModeEnum.default("half_page"),
+  plan_page_id: z3.string().trim().max(120).optional().nullable(),
+  collection_id: z3.string().uuid().optional().nullable(),
+  style_id: z3.string().uuid().optional().nullable(),
+  character_ref_id: z3.string().uuid().optional().nullable(),
+  character_key: z3.string().trim().max(120).optional().nullable(),
+  parent_illustration_id: z3.string().uuid().optional().nullable(),
+  mime_type: z3.enum(ALLOWED_IMAGE_MIME_TYPES),
+  base64_data: z3.string().min(16),
+  prompt: z3.string().trim().max(3500).optional().default(""),
+  negative_prompt: z3.string().trim().max(800).optional().default(""),
+  tags: z3.array(z3.string().trim().min(1).max(40)).max(15).optional().default([])
+}).strict();
+var illustrationStatusActionSchema = z3.object({
+  action: z3.enum(["approve", "reject", "in_review", "attach_to_page"]),
+  plan_page_id: z3.string().trim().max(120).optional().nullable(),
+  placement_mode: illustrationPlacementModeEnum.optional()
+}).strict();
+var EDIT_ACTION_PREFIX = {
+  generate: "Create an original standalone children\u2019s book illustration.",
+  regenerate: "Create a fresh standalone variation matching the brief while keeping key traits consistent.",
+  alternative: "Create a distinct creative composition alternative for the same subject and brief.",
+  change_style: "Re-render this illustration concept using the updated illustration style profile.",
+  change_background: "Keep the main subject and adjust only the background setting as specified.",
+  change_composition: "Adjust framing and visual balance for cleaner page placement.",
+  change_pose: "Show the same character in a new natural pose and action while keeping appearance consistent.",
+  adjust_colors: "Refine the color harmony and contrast according to the updated palette instructions.",
+  simplify_details: "Remove clutter and simplify fine details for clearer readability at print size."
+};
+function composeIllustrationPrompt(input) {
+  const defaultNegative = [
+    "no text",
+    "no letters",
+    "no words",
+    "no numbers",
+    "no watermarks",
+    "no signatures",
+    "no book mockup",
+    "no page borders or frames unless requested",
+    "no blurry or distorted anatomy",
+    ...input.interiorType === "black_and_white" ? ["pure black and white line art only", "no color fills"] : []
+  ];
+  const userNegative = (input.negativePrompt ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  const negativePrompt = Array.from(/* @__PURE__ */ new Set([...defaultNegative, ...userNegative])).join(", ");
+  if (input.customPromptOverride && input.customPromptOverride.trim().length > 0) {
+    return {
+      prompt: input.customPromptOverride.trim(),
+      negativePrompt
+    };
+  }
+  const lines = [
+    EDIT_ACTION_PREFIX[input.action],
+    `Subject: ${input.spec.subject}.`
+  ];
+  if (input.targetAgeGroup) lines.push(`Audience: children ages ${input.targetAgeGroup}.`);
+  if (input.spec.scene) lines.push(`Scene: ${input.spec.scene}.`);
+  if (input.spec.action) lines.push(`Action: ${input.spec.action}.`);
+  if (input.spec.composition) lines.push(`Composition: ${input.spec.composition}.`);
+  if (input.spec.camera_angle) lines.push(`Camera angle: ${input.spec.camera_angle}.`);
+  if (input.spec.environment) lines.push(`Environment: ${input.spec.environment}.`);
+  if (input.spec.palette) lines.push(`Palette: ${input.spec.palette}.`);
+  if (input.spec.lighting) lines.push(`Lighting: ${input.spec.lighting}.`);
+  if (input.spec.background) lines.push(`Background: ${input.spec.background}.`);
+  if (input.spec.placement_notes) lines.push(`Page placement note: ${input.spec.placement_notes}.`);
+  if (input.characterRef?.name) {
+    const charParts = [
+      `Character reference \u2014 ${input.characterRef.name}`,
+      input.characterRef.physical_appearance && `appearance: ${input.characterRef.physical_appearance}`,
+      input.characterRef.clothing && `clothing: ${input.characterRef.clothing}`,
+      input.characterRef.colors && `colors: ${input.characterRef.colors}`,
+      input.characterRef.accessories && `accessories: ${input.characterRef.accessories}`,
+      input.characterRef.personality && `expression/mood: ${input.characterRef.personality}`,
+      input.characterRef.visual_prompt && `visual cues: ${input.characterRef.visual_prompt}`
+    ].filter(Boolean);
+    lines.push(`${charParts.join("; ")}.`);
+  }
+  if (input.style?.name) {
+    const styleParts = [
+      `Style: ${input.style.name}`,
+      input.style.color_palette && `palette: ${input.style.color_palette}`,
+      input.style.line_weight && `line weight: ${input.style.line_weight}`,
+      input.style.texture && `texture: ${input.style.texture}`,
+      input.style.shading && `shading: ${input.style.shading}`,
+      input.style.background_treatment && `background treatment: ${input.style.background_treatment}`,
+      input.style.complexity && `complexity: ${input.style.complexity}`,
+      input.style.consistency_instructions && `consistency: ${input.style.consistency_instructions}`
+    ].filter(Boolean);
+    lines.push(`${styleParts.join("; ")}.`);
+  }
+  if (input.interiorType === "black_and_white") {
+    lines.push("Print constraint: Crisp monochrome black-and-white interior artwork suitable for KDP print.");
+  }
+  if (input.spec.extra_instructions) {
+    lines.push(`Additional guidance: ${input.spec.extra_instructions}`);
+  }
+  if (negativePrompt) {
+    lines.push(`Avoid: ${negativePrompt}.`);
+  }
+  return {
+    prompt: lines.join("\n"),
+    negativePrompt
+  };
+}
+function detectImageMimeFromBytes(bytes) {
+  if (bytes.length < 12) return null;
+  if (bytes[0] === 137 && bytes[1] === 80 && bytes[2] === 78 && bytes[3] === 71 && bytes[4] === 13 && bytes[5] === 10 && bytes[6] === 26 && bytes[7] === 10) {
+    return "image/png";
+  }
+  if (bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) {
+    return "image/jpeg";
+  }
+  if (bytes[0] === 82 && bytes[1] === 73 && bytes[2] === 70 && bytes[3] === 70 && bytes[8] === 87 && bytes[9] === 69 && bytes[10] === 66 && bytes[11] === 80) {
+    return "image/webp";
+  }
+  return null;
+}
+function readUInt32BE(b, offset) {
+  return (b[offset] << 24 | b[offset + 1] << 16 | b[offset + 2] << 8 | b[offset + 3]) >>> 0;
+}
+function readUInt16BE(b, offset) {
+  return (b[offset] << 8 | b[offset + 1]) >>> 0;
+}
+function readUInt24LE(b, offset) {
+  return (b[offset] | b[offset + 1] << 8 | b[offset + 2] << 16) >>> 0;
+}
+function readUInt16LE(b, offset) {
+  return (b[offset] | b[offset + 1] << 8) >>> 0;
+}
+function extractImageDimensions(bytes, mime) {
+  try {
+    if (mime === "image/png" && bytes.length >= 24) {
+      return {
+        width: readUInt32BE(bytes, 16),
+        height: readUInt32BE(bytes, 20)
+      };
+    }
+    if (mime === "image/jpeg") {
+      let offset = 2;
+      while (offset + 9 < bytes.length) {
+        if (bytes[offset] !== 255) break;
+        const marker = bytes[offset + 1];
+        if (marker === 192 || marker === 193 || marker === 194) {
+          return {
+            height: readUInt16BE(bytes, offset + 5),
+            width: readUInt16BE(bytes, offset + 7)
+          };
+        }
+        const len = readUInt16BE(bytes, offset + 2);
+        if (len < 2) break;
+        offset += 2 + len;
+      }
+      return null;
+    }
+    if (mime === "image/webp" && bytes.length >= 30) {
+      const chunk = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+      if (chunk === "VP8X" && bytes.length >= 30) {
+        return {
+          width: readUInt24LE(bytes, 24) + 1,
+          height: readUInt24LE(bytes, 27) + 1
+        };
+      }
+      if (chunk === "VP8 " && bytes.length >= 30) {
+        return {
+          width: readUInt16LE(bytes, 26) & 16383,
+          height: readUInt16LE(bytes, 28) & 16383
+        };
+      }
+      if (chunk === "VP8L" && bytes.length >= 25) {
+        const b1 = bytes[21];
+        const b2 = bytes[22];
+        const b3 = bytes[23];
+        const b4 = bytes[24];
+        return {
+          width: 1 + ((b2 & 63) << 8 | b1),
+          height: 1 + ((b4 & 15) << 10 | b3 << 2 | (b2 & 192) >> 6)
+        };
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+function inspectImageBytes(bytes, declaredMime, maxBytes = 15 * 1024 * 1024) {
+  if (!bytes || bytes.length === 0) {
+    return {
+      valid: false,
+      detectedMimeType: null,
+      widthPx: null,
+      heightPx: null,
+      fileSizeBytes: 0,
+      error: "Image file is empty."
+    };
+  }
+  if (bytes.length > maxBytes) {
+    return {
+      valid: false,
+      detectedMimeType: null,
+      widthPx: null,
+      heightPx: null,
+      fileSizeBytes: bytes.length,
+      error: `Image file exceeds maximum allowed size (${Math.round(maxBytes / (1024 * 1024))} MB).`
+    };
+  }
+  const detected = detectImageMimeFromBytes(bytes);
+  if (!detected) {
+    return {
+      valid: false,
+      detectedMimeType: null,
+      widthPx: null,
+      heightPx: null,
+      fileSizeBytes: bytes.length,
+      error: "Unsupported or corrupted image file. Upload a valid PNG, JPEG, or WebP image."
+    };
+  }
+  if (declaredMime && declaredMime !== detected) {
+    return {
+      valid: false,
+      detectedMimeType: detected,
+      widthPx: null,
+      heightPx: null,
+      fileSizeBytes: bytes.length,
+      error: `File signature (${detected}) does not match declared MIME type (${declaredMime}).`
+    };
+  }
+  const dims = extractImageDimensions(bytes, detected);
+  if (!dims || dims.width <= 0 || dims.height <= 0) {
+    return {
+      valid: false,
+      detectedMimeType: detected,
+      widthPx: null,
+      heightPx: null,
+      fileSizeBytes: bytes.length,
+      error: "Could not determine valid pixel dimensions from image header."
+    };
+  }
+  return {
+    valid: true,
+    detectedMimeType: detected,
+    widthPx: dims.width,
+    heightPx: dims.height,
+    fileSizeBytes: bytes.length
+  };
+}
+function convertIllustrationToPageElement(input) {
+  const trim = findTrimDefinition(input.trimSize);
+  const pageW = trim?.widthIn ?? 8.5;
+  const pageH = trim?.heightIn ?? 11;
+  const bleedIn = input.bleedConfig === "bleed" ? 0.125 : 0;
+  const pt = (inches) => Math.round(inches * 72 * 100) / 100;
+  const safeW = Math.max(2, pageW - input.marginIn * 2);
+  const safeH = Math.max(2, pageH - input.marginIn * 2);
+  const aspect = input.widthPx && input.heightPx && input.heightPx > 0 ? input.widthPx / input.heightPx : 1;
+  let boxW = safeW;
+  let boxH = safeH * 0.5;
+  let xIn = input.marginIn;
+  let yIn = input.marginIn;
+  let zIndex = 1;
+  if (input.placementMode === "full_page" || input.placementMode === "background") {
+    boxW = pageW + bleedIn * 2;
+    boxH = pageH + bleedIn * 2;
+    xIn = -bleedIn;
+    yIn = -bleedIn;
+    zIndex = 0;
+  } else if (input.placementMode === "half_page") {
+    const targetH = safeH * 0.46;
+    const fitW = Math.min(safeW, targetH * aspect);
+    const fitH = fitW / aspect;
+    boxW = fitW;
+    boxH = Math.min(targetH, fitH);
+    xIn = input.marginIn + (safeW - boxW) / 2;
+    yIn = input.marginIn + (safeH - boxH);
+    zIndex = 1;
+  } else if (input.placementMode === "character_spot") {
+    const maxDim = Math.min(safeW * 0.45, safeH * 0.35);
+    boxW = aspect >= 1 ? maxDim : maxDim * aspect;
+    boxH = aspect >= 1 ? maxDim / aspect : maxDim;
+    xIn = input.marginIn + safeW - boxW;
+    yIn = input.marginIn + safeH - boxH;
+    zIndex = 2;
+  } else {
+    const maxDim = Math.min(safeW * 0.25, 1.8);
+    boxW = aspect >= 1 ? maxDim : maxDim * aspect;
+    boxH = aspect >= 1 ? maxDim / aspect : maxDim;
+    xIn = input.marginIn;
+    yIn = input.marginIn + safeH - boxH;
+    zIndex = 1;
+  }
+  return {
+    element_type: "image",
+    z_index: zIndex,
+    x: pt(xIn),
+    y: pt(yIn),
+    width: pt(boxW),
+    height: pt(boxH),
+    content: {
+      title: input.title,
+      alt: input.altText ?? input.title,
+      placement_mode: input.placementMode,
+      preserve_aspect_ratio: true,
+      bleed_aware: input.bleedConfig === "bleed",
+      natural_width_px: input.widthPx,
+      natural_height_px: input.heightPx
+    },
+    style: {
+      objectFit: input.placementMode === "full_page" || input.placementMode === "background" ? "cover" : "contain",
+      opacity: input.placementMode === "background" ? 0.28 : 1
+    }
+  };
+}
+
 // server/providers.ts
 import { GoogleGenAI } from "@google/genai";
 var WriterProviderError = class extends Error {
   constructor(code, message, statusCode) {
     super(message);
     this.name = "WriterProviderError";
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+};
+var ImageProviderError = class extends Error {
+  constructor(code, message, statusCode) {
+    super(message);
+    this.name = "ImageProviderError";
     this.code = code;
     this.statusCode = statusCode;
   }
@@ -1246,6 +1759,197 @@ function getTextProviderDescriptor() {
     name: cfg.aiTextProvider,
     model: cfg.aiTextModel,
     configured: cfg.aiTextProvider === "gemini" && Boolean(cfg.geminiApiKey)
+  };
+}
+function mapImageProviderError(err) {
+  if (err instanceof ImageProviderError) return err;
+  const status = typeof err === "object" && err !== null && "status" in err && typeof err.status === "number" ? err.status : void 0;
+  const rawMsg = err instanceof Error ? err.message : String(err);
+  if (status === 401 || status === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(rawMsg)) {
+    return new ImageProviderError(
+      "provider_auth_error",
+      "The AI image provider rejected the server API key. Verify AI_IMAGE_API_KEY / GEMINI_API_KEY and billing tier.",
+      502
+    );
+  }
+  if (status === 429 || /RESOURCE_EXHAUSTED|rate limit|quota/i.test(rawMsg)) {
+    return new ImageProviderError(
+      "provider_rate_limited",
+      "The AI image provider rate limit or quota was reached. Note that Gemini image models require a paid API tier.",
+      429
+    );
+  }
+  if (/timeout|aborted|ETIMEDOUT/i.test(rawMsg)) {
+    return new ImageProviderError(
+      "provider_timeout",
+      "The AI image provider timed out before returning an image. No existing asset was overwritten.",
+      504
+    );
+  }
+  return new ImageProviderError(
+    "provider_unavailable",
+    "The AI image provider failed to generate the illustration. No existing asset was overwritten.",
+    502
+  );
+}
+function isRetryableImageError(err) {
+  return err.code === "provider_timeout" || err.code === "provider_unavailable";
+}
+var UnconfiguredImageProviderAdapter = class {
+  constructor() {
+    this.name = "unconfigured";
+    this.model = "none";
+    this.capabilities = getImageCapabilitiesForModel("unconfigured", "none");
+  }
+  isConfigured() {
+    return false;
+  }
+  async generate() {
+    throw new ImageProviderError(
+      "provider_not_configured",
+      "No AI image provider is configured on the server (set AI_IMAGE_PROVIDER=gemini and a paid GEMINI_API_KEY / AI_IMAGE_API_KEY). Manual image upload works without any paid API.",
+      503
+    );
+  }
+};
+var GeminiImageProviderAdapter = class {
+  constructor(apiKey, model, options) {
+    this.name = "gemini";
+    this.apiKey = apiKey;
+    this.model = model;
+    this.timeoutMs = options?.timeoutMs ?? 9e4;
+    this.maxRetries = Math.min(3, Math.max(0, options?.maxRetries ?? 1));
+    this.maxUploadBytes = options?.maxUploadBytes ?? 15 * 1024 * 1024;
+    this.capabilities = getImageCapabilitiesForModel("gemini", model);
+  }
+  isConfigured() {
+    return Boolean(this.apiKey && this.apiKey.trim().length > 0);
+  }
+  async generate(request) {
+    if (!this.isConfigured()) {
+      throw new ImageProviderError(
+        "provider_not_configured",
+        "No server-side Gemini image API key is configured. Use manual upload or configure GEMINI_API_KEY / AI_IMAGE_API_KEY.",
+        503
+      );
+    }
+    if (!this.capabilities.aspectRatios.includes(request.aspectRatio)) {
+      throw new ImageProviderError(
+        "unsupported_capability",
+        `Aspect ratio "${request.aspectRatio}" is not supported by model "${this.model}".`,
+        400
+      );
+    }
+    const requestedSize = request.imageSize ?? "1K";
+    const supportsSizes = this.model === "gemini-nano-banana-3" || this.model === "gemini-3-pro-image";
+    if (requestedSize !== "1K" && !supportsSizes) {
+      throw new ImageProviderError(
+        "unsupported_capability",
+        `Model "${this.model}" only supports 1K resolution. Switch AI_IMAGE_MODEL to gemini-nano-banana-3 for 2K/4K output.`,
+        400
+      );
+    }
+    const ai = new GoogleGenAI({
+      apiKey: this.apiKey,
+      httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+    });
+    const inputPayload = request.referenceImage ? [
+      {
+        type: "image",
+        data: request.referenceImage.base64Data,
+        mime_type: request.referenceImage.mimeType
+      },
+      {
+        type: "text",
+        text: request.prompt
+      }
+    ] : request.prompt;
+    const responseFormat = supportsSizes ? {
+      type: "image",
+      aspect_ratio: request.aspectRatio,
+      image_size: requestedSize
+    } : {
+      type: "image",
+      aspect_ratio: request.aspectRatio
+    };
+    const startedAt = Date.now();
+    let lastError = null;
+    for (let attempt = 1; attempt <= this.maxRetries + 1; attempt += 1) {
+      let timer;
+      try {
+        const timeoutPromise = new Promise((_resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error("Request timeout exceeded"));
+          }, this.timeoutMs);
+        });
+        const interactionPromise = ai.interactions.create({
+          model: this.model,
+          input: inputPayload,
+          response_format: responseFormat,
+          store: false
+        });
+        const interaction = await Promise.race([interactionPromise, timeoutPromise]);
+        const img = interaction.output_image;
+        if (!img?.data) {
+          throw new ImageProviderError(
+            "invalid_image_response",
+            "The AI image provider did not return image bytes. No asset was saved.",
+            502
+          );
+        }
+        const bytes = Buffer.from(img.data, "base64");
+        const inspected = inspectImageBytes(bytes, void 0, this.maxUploadBytes);
+        if (!inspected.valid || !inspected.detectedMimeType || !inspected.widthPx || !inspected.heightPx) {
+          throw new ImageProviderError(
+            "invalid_image_response",
+            inspected.error ?? "Returned image data was invalid or unreadable.",
+            502
+          );
+        }
+        return {
+          bytes,
+          mimeType: inspected.detectedMimeType,
+          widthPx: inspected.widthPx,
+          heightPx: inspected.heightPx,
+          provider: this.name,
+          model: this.model,
+          durationMs: Date.now() - startedAt,
+          attempts: attempt
+        };
+      } catch (err) {
+        const mapped = mapImageProviderError(err);
+        lastError = mapped;
+        if (attempt <= this.maxRetries && isRetryableImageError(mapped)) {
+          await new Promise((r) => setTimeout(r, 400 * attempt));
+          continue;
+        }
+        throw mapped;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+    throw lastError ?? new ImageProviderError("provider_unavailable", "Image generation failed.", 502);
+  }
+};
+function createConfiguredImageProvider() {
+  const cfg = getServerConfig();
+  if (cfg.aiImageProvider === "gemini") {
+    return new GeminiImageProviderAdapter(cfg.aiImageApiKey, cfg.aiImageModel, {
+      timeoutMs: cfg.aiImageTimeoutMs,
+      maxRetries: cfg.aiImageMaxRetries,
+      maxUploadBytes: cfg.aiImageMaxUploadBytes
+    });
+  }
+  return new UnconfiguredImageProviderAdapter();
+}
+function getImageProviderDescriptor() {
+  const cfg = getServerConfig();
+  const configured = cfg.aiImageProvider === "gemini" && Boolean(cfg.aiImageApiKey && cfg.aiImageApiKey.trim().length > 0);
+  return {
+    name: cfg.aiImageProvider,
+    model: cfg.aiImageModel,
+    configured,
+    capabilities: getImageCapabilitiesForModel(cfg.aiImageProvider, cfg.aiImageModel)
   };
 }
 
@@ -1660,8 +2364,320 @@ async function runPageGeneration(input) {
   };
 }
 
+// server/illustrationService.ts
+import crypto from "node:crypto";
+
+// shared/illustrationQc.ts
+var SUPPORTED_MIMES = /* @__PURE__ */ new Set(["image/png", "image/jpeg", "image/webp"]);
+function validateIllustrationAsset(input) {
+  const findings = [];
+  const maxBytes = input.maxUploadBytes ?? 15 * 1024 * 1024;
+  if (!input.fileSizeBytes || input.fileSizeBytes <= 0) {
+    findings.push({
+      id: "empty_file",
+      severity: "error",
+      kind: "automated_technical",
+      category: "integrity",
+      label: "Empty or missing image file",
+      message: "Image payload has zero bytes and cannot be placed in a book."
+    });
+  } else if (input.fileSizeBytes > maxBytes) {
+    findings.push({
+      id: "file_too_large",
+      severity: "error",
+      kind: "automated_technical",
+      category: "integrity",
+      label: "File size exceeds storage limit",
+      message: `${(input.fileSizeBytes / (1024 * 1024)).toFixed(2)} MB exceeds the ${(maxBytes / (1024 * 1024)).toFixed(0)} MB limit.`
+    });
+  } else {
+    findings.push({
+      id: "file_size_ok",
+      severity: "pass",
+      kind: "automated_technical",
+      category: "integrity",
+      label: "File integrity & size OK",
+      message: `${(input.fileSizeBytes / 1024).toFixed(0)} KB is within the storage limit.`
+    });
+  }
+  if (!SUPPORTED_MIMES.has(input.mimeType)) {
+    findings.push({
+      id: "unsupported_format",
+      severity: "error",
+      kind: "automated_technical",
+      category: "format",
+      label: "Unsupported image format",
+      message: `Format "${input.mimeType}" is unsupported. Use PNG, JPEG, or WebP.`
+    });
+  } else {
+    findings.push({
+      id: "format_ok",
+      severity: "pass",
+      kind: "automated_technical",
+      category: "format",
+      label: "Supported print format",
+      message: `Format ${input.mimeType} is accepted by private Storage and PDF assembly.`
+    });
+  }
+  let estimatedPrintDpi = null;
+  if (!input.widthPx || !input.heightPx || input.widthPx <= 0 || input.heightPx <= 0) {
+    findings.push({
+      id: "missing_dimensions",
+      severity: "error",
+      kind: "automated_technical",
+      category: "dimensions",
+      label: "Invalid pixel dimensions",
+      message: "Could not read positive width and height from this image file."
+    });
+  } else {
+    const trim = findTrimDefinition(input.trimSize);
+    const pageW = trim?.widthIn ?? 8.5;
+    const pageH = trim?.heightIn ?? 11;
+    let targetWIn = pageW - 1.25;
+    let targetHIn = (pageH - 1.25) * 0.46;
+    if (input.placementMode === "full_page" || input.placementMode === "background") {
+      targetWIn = pageW;
+      targetHIn = pageH;
+    } else if (input.placementMode === "character_spot") {
+      targetWIn = Math.min(3.2, pageW * 0.4);
+      targetHIn = Math.min(3.2, pageH * 0.35);
+    } else if (input.placementMode === "decorative") {
+      targetWIn = 1.6;
+      targetHIn = 1.6;
+    }
+    const dpiX = input.widthPx / Math.max(0.5, targetWIn);
+    const dpiY = input.heightPx / Math.max(0.5, targetHIn);
+    estimatedPrintDpi = Math.round(Math.min(dpiX, dpiY));
+    if (estimatedPrintDpi < 150) {
+      findings.push({
+        id: "resolution_low",
+        severity: "warning",
+        kind: "automated_technical",
+        category: "resolution",
+        label: "Low estimated print resolution",
+        message: `${input.widthPx}\xD7${input.heightPx} px is ~${estimatedPrintDpi} DPI for "${input.placementMode.replace(/_/g, " ")}". KDP recommends 300 DPI for crisp print quality.`
+      });
+    } else if (estimatedPrintDpi < 300) {
+      findings.push({
+        id: "resolution_below_300",
+        severity: "warning",
+        kind: "automated_technical",
+        category: "resolution",
+        label: "Below 300 DPI KDP target",
+        message: `${input.widthPx}\xD7${input.heightPx} px is ~${estimatedPrintDpi} DPI at target placement. Consider regenerating or uploading a higher-resolution asset.`
+      });
+    } else {
+      findings.push({
+        id: "resolution_ok",
+        severity: "pass",
+        kind: "automated_technical",
+        category: "resolution",
+        label: "Print resolution meets 300 DPI target",
+        message: `${input.widthPx}\xD7${input.heightPx} px (~${estimatedPrintDpi} DPI) is crisp for "${input.placementMode.replace(/_/g, " ")}".`
+      });
+    }
+    const aspect = input.widthPx / input.heightPx;
+    const pageAspect = pageW / pageH;
+    if ((input.placementMode === "full_page" || input.placementMode === "background") && Math.abs(aspect - pageAspect) > 0.35) {
+      findings.push({
+        id: "aspect_ratio_mismatch",
+        severity: "warning",
+        kind: "automated_technical",
+        category: "aspect_ratio",
+        label: "Aspect ratio differs from page trim",
+        message: `Image ratio (${aspect.toFixed(2)}) differs notably from ${input.trimSize} (${pageAspect.toFixed(2)}). Cropping may occur in Page Designer.`
+      });
+    }
+  }
+  if (input.sha256Hash && input.existingHashesInBook && input.existingHashesInBook.includes(input.sha256Hash)) {
+    findings.push({
+      id: "duplicate_asset",
+      severity: "warning",
+      kind: "automated_technical",
+      category: "duplicate",
+      label: "Identical image already exists in this book",
+      message: "SHA-256 digest matches another asset in this book. Verify this is intentional reuse."
+    });
+  }
+  if (input.interiorType === "black_and_white") {
+    findings.push({
+      id: "bw_interior_check",
+      severity: "warning",
+      kind: "human_review",
+      category: "print_compatibility",
+      label: "Black & White interior print review",
+      message: "This book is set to Black & White interior. Visually confirm strong grayscale contrast and clear linework without relying on color."
+    });
+  }
+  if (input.hasCharacterRef) {
+    findings.push({
+      id: "character_consistency_review",
+      severity: "warning",
+      kind: "human_review",
+      category: "consistency",
+      label: "Human review: Character consistency",
+      message: "Image models can vary between generations. Compare this image side-by-side with the approved character reference before approving."
+    });
+  }
+  if (input.hasStyleProfile) {
+    findings.push({
+      id: "style_consistency_review",
+      severity: "warning",
+      kind: "human_review",
+      category: "consistency",
+      label: "Human review: Style consistency",
+      message: "Confirm line weight, texture, and palette match your book\u2019s style profile."
+    });
+  }
+  if (input.isAiGenerated) {
+    findings.push({
+      id: "text_artifact_review",
+      severity: "warning",
+      kind: "human_review",
+      category: "text_artifacts",
+      label: "Human review: Unwanted text or artifacts",
+      message: "Inspect the artwork for garbled text, extra fingers, or stray AI artifacts."
+    });
+  }
+  const licensingDisclaimer = "Automated checks cannot guarantee copyright originality, commercial licensing, or legal clearance. Verify your image provider\u2019s commercial-use terms and KDP AI-content disclosure rules before publishing.";
+  const consistencyDisclaimer = "AI image models cannot guarantee identical character likeness across generations; human side-by-side inspection is always required.";
+  findings.push({
+    id: "licensing_verification",
+    severity: "warning",
+    kind: "human_review",
+    category: "licensing",
+    label: "Human verification: Licensing & KDP disclosure",
+    message: licensingDisclaimer
+  });
+  const errorCount = findings.filter((f) => f.severity === "error").length;
+  const warningCount = findings.filter((f) => f.severity === "warning").length;
+  const passedCount = findings.filter((f) => f.severity === "pass").length;
+  const status = errorCount > 0 ? "error" : warningCount > 0 ? "warning" : "pass";
+  return {
+    status,
+    errorCount,
+    warningCount,
+    passedCount,
+    estimatedPrintDpi,
+    findings,
+    licensingDisclaimer,
+    consistencyDisclaimer,
+    checkedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+
+// server/illustrationService.ts
+function evaluateImageUsageLimits(usage, overrides) {
+  const cfg = getServerConfig();
+  const maxUser = overrides?.maxImagesPerUserDay ?? cfg.aiMaxImagesPerUserDay;
+  const maxBook = overrides?.maxImagesPerBookDay ?? cfg.aiMaxImagesPerBookDay;
+  const maxCost = overrides?.maxDailyImageCostUsd ?? cfg.aiMaxDailyImageCostUsd;
+  const limits = {
+    maxImagesPerUserDay: maxUser,
+    maxImagesPerBookDay: maxBook,
+    maxDailyImageCostUsd: maxCost
+  };
+  if (usage.userImagesToday >= maxUser) {
+    return {
+      allowed: false,
+      error: "user_image_daily_limit_reached",
+      message: `Daily AI image generation limit reached for your account (${maxUser}/day).`,
+      limits
+    };
+  }
+  if (usage.bookImagesToday >= maxBook) {
+    return {
+      allowed: false,
+      error: "book_image_daily_limit_reached",
+      message: `Daily AI image generation limit reached for this book (${maxBook}/day).`,
+      limits
+    };
+  }
+  if (maxCost > 0 && usage.userImageCostTodayUsd >= maxCost) {
+    return {
+      allowed: false,
+      error: "daily_image_spending_limit_reached",
+      message: `Daily estimated image spending cap reached ($${maxCost.toFixed(2)}/day).`,
+      limits
+    };
+  }
+  return { allowed: true, limits };
+}
+function calculateEstimatedImageCostUsd(rateOverride) {
+  const cfg = getServerConfig();
+  const rate = rateOverride !== void 0 ? rateOverride : cfg.aiImageCostPerImageUsd;
+  if (rate === null || !Number.isFinite(rate) || rate < 0) return null;
+  return Math.round(rate * 1e5) / 1e5;
+}
+var MIME_TO_EXT = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp"
+};
+function buildSafeStorageObjectPath(userId, bookId, versionGroupId, versionNumber, mimeType) {
+  const safeExt = MIME_TO_EXT[mimeType] ?? "png";
+  const cleanGroup = versionGroupId.replace(/[^a-zA-Z0-9-]/g, "").slice(0, 48) || crypto.randomUUID();
+  const nonce = crypto.randomBytes(6).toString("hex");
+  return `${userId}/${bookId}/illustrations/${cleanGroup}_v${Math.max(1, versionNumber)}_${nonce}.${safeExt}`;
+}
+function computeSha256Hex(bytes) {
+  return crypto.createHash("sha256").update(bytes).digest("hex");
+}
+async function runIllustrationGeneration(input) {
+  const cfg = getServerConfig();
+  const composed = composeIllustrationPrompt({
+    action: input.action,
+    spec: input.promptSpec,
+    style: input.style,
+    characterRef: input.characterRef,
+    interiorType: input.book.interior_type,
+    targetAgeGroup: input.book.target_age_group,
+    negativePrompt: input.negativePrompt,
+    customPromptOverride: input.customPromptOverride
+  });
+  const result = await input.adapter.generate({
+    prompt: composed.prompt,
+    negativePrompt: composed.negativePrompt,
+    aspectRatio: input.aspectRatio,
+    imageSize: input.imageSize,
+    referenceImage: input.referenceImage
+  });
+  const sha256Hash = computeSha256Hex(result.bytes);
+  const validationReport = validateIllustrationAsset({
+    mimeType: result.mimeType,
+    widthPx: result.widthPx,
+    heightPx: result.heightPx,
+    fileSizeBytes: result.bytes.length,
+    sha256Hash,
+    existingHashesInBook: input.existingHashesInBook,
+    placementMode: input.placementMode,
+    trimSize: input.book.trim_size,
+    interiorType: input.book.interior_type,
+    hasCharacterRef: Boolean(input.characterRef?.name),
+    hasStyleProfile: Boolean(input.style?.name),
+    isAiGenerated: true,
+    maxUploadBytes: cfg.aiImageMaxUploadBytes
+  });
+  return {
+    bytes: result.bytes,
+    mimeType: result.mimeType,
+    widthPx: result.widthPx,
+    heightPx: result.heightPx,
+    fileSizeBytes: result.bytes.length,
+    sha256Hash,
+    provider: result.provider,
+    model: result.model,
+    durationMs: result.durationMs,
+    attempts: result.attempts,
+    composedPrompt: composed.prompt,
+    composedNegativePrompt: composed.negativePrompt,
+    validationReport,
+    estimatedCostUsd: calculateEstimatedImageCostUsd()
+  };
+}
+
 // server/app.ts
-var planPageIdParamSchema = z3.string().trim().min(1).max(120);
+var planPageIdParamSchema = z4.string().trim().min(1).max(120);
 function isAllowedOrigin(origin, host, appUrl) {
   if (!origin) return true;
   try {
@@ -1686,6 +2702,7 @@ function createApiApp(deps = {}) {
   const auth = deps.authMiddleware ?? requireSupabaseAuth;
   const getClient = deps.createClient ?? createUserSupabaseClient;
   const getTextProvider = deps.textProviderFactory ?? createConfiguredTextProvider;
+  const getImageProvider = deps.imageProviderFactory ?? createConfiguredImageProvider;
   app.set("trust proxy", 1);
   app.disable("x-powered-by");
   app.use((req, res, next) => {
@@ -1706,7 +2723,15 @@ function createApiApp(deps = {}) {
     }
     next();
   });
-  app.use(express.json({ limit: "2mb" }));
+  const defaultJsonParser = express.json({ limit: "2mb" });
+  const uploadJsonParser = express.json({ limit: "22mb" });
+  app.use((req, res, next) => {
+    if (req.method === "POST" && /^\/api\/books\/[^/]+\/illustrations\/upload$/.test(req.path)) {
+      next();
+      return;
+    }
+    defaultJsonParser(req, res, next);
+  });
   const apiLimiter = rateLimit({
     windowMs: 60 * 1e3,
     max: 120,
@@ -1729,6 +2754,16 @@ function createApiApp(deps = {}) {
     message: {
       error: "ai_rate_limited",
       message: "AI generation rate limit reached. Please wait a moment before generating again."
+    }
+  });
+  const imageGenerationLimiter = rateLimit({
+    windowMs: 60 * 1e3,
+    max: deps.imageRateLimitMax ?? 10,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+      error: "image_rate_limited",
+      message: "AI image generation rate limit reached. Please wait a moment before generating again."
     }
   });
   app.use("/api", apiLimiter);
@@ -3046,6 +4081,928 @@ function createApiApp(deps = {}) {
       isAiGenerated: false
     });
     res.json({ report });
+  });
+  async function fetchDailyImageUsage(client, userId, bookId) {
+    const startOfDay = getStartOfUtcDayIso();
+    const [{ data: userRows }, { data: bookRows }] = await Promise.all([
+      client.from("ai_generations").select("estimated_cost_usd, status, task_type, created_at").eq("user_id", userId).gte("created_at", startOfDay),
+      client.from("ai_generations").select("estimated_cost_usd, status, task_type, created_at").eq("user_id", userId).eq("book_id", bookId).gte("created_at", startOfDay)
+    ]);
+    const uImg = (Array.isArray(userRows) ? userRows : []).filter(
+      (r) => r.task_type === "image_generation"
+    );
+    const bImg = (Array.isArray(bookRows) ? bookRows : []).filter(
+      (r) => r.task_type === "image_generation"
+    );
+    const userImageCostTodayUsd = uImg.reduce(
+      (sum, r) => sum + (typeof r.estimated_cost_usd === "number" ? r.estimated_cost_usd : 0),
+      0
+    );
+    return {
+      userImagesToday: uImg.length,
+      bookImagesToday: bImg.length,
+      userImageCostTodayUsd: Math.round(userImageCostTodayUsd * 1e5) / 1e5
+    };
+  }
+  async function attachSignedUrls(client, rows) {
+    const bucket = getServerConfig().assetsBucket;
+    if (!client.storage || typeof client.storage.from !== "function") return rows;
+    return Promise.all(
+      rows.map(async (row) => {
+        const path2 = typeof row.storage_path === "string" ? row.storage_path : "";
+        if (!path2) return { ...row, signed_url: null };
+        try {
+          const { data } = await client.storage.from(bucket).createSignedUrl(path2, 3600);
+          return { ...row, signed_url: data?.signedUrl ?? null };
+        } catch {
+          return { ...row, signed_url: null };
+        }
+      })
+    );
+  }
+  app.get("/api/books/:id/illustrations/overview", auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: "invalid_id", message: "Invalid book ID." });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { data: book } = await client.from("books").select("*").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+    if (!book) {
+      res.status(404).json({ error: "not_found", message: "Book not found or access denied." });
+      return;
+    }
+    const [
+      { data: plan },
+      { data: continuity },
+      { data: drafts },
+      { data: collections },
+      { data: styles },
+      { data: charRefs },
+      { data: illustrations },
+      usage
+    ] = await Promise.all([
+      client.from("book_plans").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle(),
+      client.from("book_continuity").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle(),
+      client.from("writer_drafts").select("id, plan_page_id, version_number, status, is_current_accepted, structured_content, plain_text_summary").eq("book_id", idParsed.data).eq("user_id", req.user.id).eq("is_current_accepted", true),
+      client.from("illustration_collections").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).order("created_at", { ascending: false }),
+      client.from("illustration_styles").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).order("created_at", { ascending: false }),
+      client.from("character_visual_references").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).order("version_number", { ascending: false }),
+      client.from("illustrations").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).order("created_at", { ascending: false }),
+      fetchDailyImageUsage(client, req.user.id, idParsed.data)
+    ]);
+    const enrichedIllustrations = await attachSignedUrls(
+      client,
+      Array.isArray(illustrations) ? illustrations : []
+    );
+    const providerDesc = getImageProviderDescriptor();
+    const limitStatus = evaluateImageUsageLimits(usage);
+    const publicCfg = buildPublicStatus(getServerConfig());
+    res.json({
+      book,
+      plan: plan ?? null,
+      continuity: continuity ?? null,
+      acceptedDrafts: drafts ?? [],
+      collections: collections ?? [],
+      styles: styles ?? [],
+      characterReferences: charRefs ?? [],
+      illustrations: enrichedIllustrations,
+      provider: {
+        ...providerDesc,
+        pricingConfigured: publicCfg.providers.image.pricingConfigured,
+        costNotice: publicCfg.providers.image.costNotice,
+        licensingNotice: publicCfg.providers.image.licensingNotice
+      },
+      usage: { ...usage, ...limitStatus.limits }
+    });
+  });
+  app.get("/api/books/:id/illustrations/collections", auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { data, error } = await client.from("illustration_collections").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).order("created_at", { ascending: false });
+    if (error) {
+      res.status(500).json({ error: "query_failed" });
+      return;
+    }
+    res.json({ collections: data ?? [] });
+  });
+  app.post("/api/books/:id/illustrations/collections", writeLimiter, auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const parsed = illustrationCollectionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "validation_failed", issues: parsed.error.flatten().fieldErrors });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { data: ownedBook } = await client.from("books").select("id").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+    if (!ownedBook) {
+      res.status(404).json({ error: "not_found", message: "Book not found or access denied." });
+      return;
+    }
+    const { data, error } = await client.from("illustration_collections").insert({ ...parsed.data, book_id: idParsed.data, user_id: req.user.id }).select("*").single();
+    if (error || !data) {
+      res.status(500).json({ error: "create_failed", message: "Could not create collection." });
+      return;
+    }
+    res.status(201).json({ collection: data });
+  });
+  app.get("/api/books/:id/illustrations/styles", auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { data, error } = await client.from("illustration_styles").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).order("created_at", { ascending: false });
+    if (error) {
+      res.status(500).json({ error: "query_failed" });
+      return;
+    }
+    res.json({ styles: data ?? [] });
+  });
+  app.post("/api/books/:id/illustrations/styles", writeLimiter, auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const parsed = illustrationStyleInputSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "validation_failed", issues: parsed.error.flatten().fieldErrors });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { data: ownedBook } = await client.from("books").select("id").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+    if (!ownedBook) {
+      res.status(404).json({ error: "not_found", message: "Book not found or access denied." });
+      return;
+    }
+    const { data, error } = await client.from("illustration_styles").insert({ ...parsed.data, book_id: idParsed.data, user_id: req.user.id }).select("*").single();
+    if (error || !data) {
+      res.status(500).json({ error: "create_failed", message: "Could not save style profile." });
+      return;
+    }
+    res.status(201).json({ style: data });
+  });
+  app.patch(
+    "/api/books/:id/illustrations/styles/:styleId",
+    writeLimiter,
+    auth,
+    async (req, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const styleParsed = uuidParamSchema.safeParse(req.params.styleId);
+      if (!idParsed.success || !styleParsed.success) {
+        res.status(400).json({ error: "invalid_id" });
+        return;
+      }
+      const parsed = illustrationStyleInputSchema.partial().safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: "validation_failed", issues: parsed.error.flatten().fieldErrors });
+        return;
+      }
+      const client = getClient(req.accessToken);
+      if (!client) {
+        res.status(503).json({ error: "supabase_not_configured" });
+        return;
+      }
+      const { data, error } = await client.from("illustration_styles").update(parsed.data).eq("id", styleParsed.data).eq("book_id", idParsed.data).eq("user_id", req.user.id).select("*").single();
+      if (error || !data) {
+        res.status(404).json({ error: "not_found", message: "Style profile not found." });
+        return;
+      }
+      res.json({ style: data });
+    }
+  );
+  app.get("/api/books/:id/illustrations/character-references", auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { data, error } = await client.from("character_visual_references").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).order("version_number", { ascending: false });
+    if (error) {
+      res.status(500).json({ error: "query_failed" });
+      return;
+    }
+    res.json({ characterReferences: data ?? [] });
+  });
+  app.post(
+    "/api/books/:id/illustrations/character-references",
+    writeLimiter,
+    auth,
+    async (req, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      if (!idParsed.success) {
+        res.status(400).json({ error: "invalid_id" });
+        return;
+      }
+      const parsed = characterVisualRefInputSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: "validation_failed", issues: parsed.error.flatten().fieldErrors });
+        return;
+      }
+      const client = getClient(req.accessToken);
+      if (!client) {
+        res.status(503).json({ error: "supabase_not_configured" });
+        return;
+      }
+      const { data: ownedBook } = await client.from("books").select("id").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+      if (!ownedBook) {
+        res.status(404).json({ error: "not_found", message: "Book not found or access denied." });
+        return;
+      }
+      const { data: existingRefs } = await client.from("character_visual_references").select("id, version_number").eq("book_id", idParsed.data).eq("character_key", parsed.data.character_key).eq("user_id", req.user.id).order("version_number", { ascending: false }).limit(1);
+      const latest = Array.isArray(existingRefs) && existingRefs[0] ? existingRefs[0] : null;
+      const nextVersion = latest ? latest.version_number + 1 : 1;
+      const { data, error } = await client.from("character_visual_references").insert({
+        ...parsed.data,
+        book_id: idParsed.data,
+        user_id: req.user.id,
+        version_number: nextVersion,
+        parent_ref_id: parsed.data.parent_ref_id ?? latest?.id ?? null,
+        approval_status: "draft",
+        is_current_approved: false,
+        provenance: "human_created"
+      }).select("*").single();
+      if (error || !data) {
+        res.status(500).json({ error: "create_failed", message: "Could not save character reference version." });
+        return;
+      }
+      res.status(201).json({ characterReference: data });
+    }
+  );
+  app.post(
+    "/api/books/:id/illustrations/character-references/:refId/approve",
+    writeLimiter,
+    auth,
+    async (req, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const refParsed = uuidParamSchema.safeParse(req.params.refId);
+      if (!idParsed.success || !refParsed.success) {
+        res.status(400).json({ error: "invalid_id" });
+        return;
+      }
+      const client = getClient(req.accessToken);
+      if (!client) {
+        res.status(503).json({ error: "supabase_not_configured" });
+        return;
+      }
+      const { data, error } = await client.rpc("approve_character_reference", {
+        p_book_id: idParsed.data,
+        p_ref_id: refParsed.data
+      });
+      if (error || !data) {
+        res.status(404).json({ error: "approve_failed", message: error?.message || "Character reference not found." });
+        return;
+      }
+      res.json({ characterReference: data });
+    }
+  );
+  app.get("/api/books/:id/illustrations", auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { data: ownedBook } = await client.from("books").select("id").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+    if (!ownedBook) {
+      res.status(404).json({ error: "not_found", message: "Book not found or access denied." });
+      return;
+    }
+    const { data, error } = await client.from("illustrations").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).order("created_at", { ascending: false });
+    if (error) {
+      res.status(500).json({ error: "query_failed" });
+      return;
+    }
+    let list = Array.isArray(data) ? data : [];
+    const { plan_page_id, character_key, asset_kind, approval_status, collection_id, q } = req.query;
+    if (typeof plan_page_id === "string" && plan_page_id) {
+      list = list.filter((r) => r.plan_page_id === plan_page_id);
+    }
+    if (typeof character_key === "string" && character_key) {
+      list = list.filter((r) => r.character_key === character_key);
+    }
+    if (typeof asset_kind === "string" && asset_kind) {
+      list = list.filter((r) => r.asset_kind === asset_kind);
+    }
+    if (typeof approval_status === "string" && approval_status) {
+      list = list.filter((r) => r.approval_status === approval_status);
+    }
+    if (typeof collection_id === "string" && collection_id) {
+      list = list.filter((r) => r.collection_id === collection_id);
+    }
+    if (typeof q === "string" && q.trim()) {
+      const needle = q.trim().toLowerCase();
+      list = list.filter(
+        (r) => String(r.title ?? "").toLowerCase().includes(needle) || String(r.prompt ?? "").toLowerCase().includes(needle)
+      );
+    }
+    const enriched = await attachSignedUrls(client, list);
+    res.json({ illustrations: enriched });
+  });
+  app.post(
+    "/api/books/:id/illustrations/upload",
+    uploadJsonParser,
+    writeLimiter,
+    auth,
+    async (req, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      if (!idParsed.success) {
+        res.status(400).json({ error: "invalid_id", message: "Invalid book ID." });
+        return;
+      }
+      const parsed = illustrationUploadRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: "validation_failed",
+          message: "Invalid illustration upload payload.",
+          issues: parsed.error.flatten().fieldErrors
+        });
+        return;
+      }
+      const client = getClient(req.accessToken);
+      if (!client) {
+        res.status(503).json({ error: "supabase_not_configured" });
+        return;
+      }
+      const { data: book } = await client.from("books").select("*").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+      if (!book) {
+        res.status(404).json({ error: "not_found", message: "Book not found or access denied." });
+        return;
+      }
+      if (parsed.data.collection_id) {
+        const { data: col } = await client.from("illustration_collections").select("id").eq("id", parsed.data.collection_id).eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+        if (!col) {
+          res.status(404).json({ error: "collection_not_found", message: "Collection does not belong to this book." });
+          return;
+        }
+      }
+      let versionGroupId = crypto2.randomUUID();
+      let nextVersion = 1;
+      if (parsed.data.parent_illustration_id) {
+        const { data: parent } = await client.from("illustrations").select("id, version_group_id, version_number").eq("id", parsed.data.parent_illustration_id).eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+        if (!parent) {
+          res.status(404).json({ error: "parent_not_found", message: "Parent illustration does not belong to this book." });
+          return;
+        }
+        versionGroupId = String(parent.version_group_id || parent.id);
+        const { data: groupRows } = await client.from("illustrations").select("version_number").eq("book_id", idParsed.data).eq("version_group_id", versionGroupId).eq("user_id", req.user.id).order("version_number", { ascending: false }).limit(1);
+        nextVersion = Array.isArray(groupRows) && groupRows[0]?.version_number ? groupRows[0].version_number + 1 : 2;
+      }
+      const cleanBase64 = parsed.data.base64_data.replace(/^data:image\/[a-zA-Z+]+;base64,/, "");
+      const bytes = Buffer.from(cleanBase64, "base64");
+      const liveCfg = getServerConfig();
+      const inspected = inspectImageBytes(bytes, parsed.data.mime_type, liveCfg.aiImageMaxUploadBytes);
+      if (!inspected.valid || !inspected.detectedMimeType || !inspected.widthPx || !inspected.heightPx) {
+        res.status(400).json({
+          error: "invalid_image_file",
+          message: inspected.error ?? "Uploaded image failed binary integrity checks."
+        });
+        return;
+      }
+      const sha256Hash = computeSha256Hex(bytes);
+      const { data: hashRows } = await client.from("illustrations").select("sha256_hash").eq("book_id", idParsed.data).eq("user_id", req.user.id);
+      const existingHashes = (Array.isArray(hashRows) ? hashRows : []).map((r) => r.sha256_hash).filter((h) => Boolean(h));
+      const validationReport = validateIllustrationAsset({
+        mimeType: inspected.detectedMimeType,
+        widthPx: inspected.widthPx,
+        heightPx: inspected.heightPx,
+        fileSizeBytes: bytes.length,
+        sha256Hash,
+        existingHashesInBook: existingHashes,
+        placementMode: parsed.data.placement_mode,
+        trimSize: book.trim_size,
+        interiorType: book.interior_type,
+        hasCharacterRef: Boolean(parsed.data.character_ref_id),
+        hasStyleProfile: Boolean(parsed.data.style_id),
+        isAiGenerated: false,
+        maxUploadBytes: liveCfg.aiImageMaxUploadBytes
+      });
+      const storagePath = buildSafeStorageObjectPath(
+        req.user.id,
+        idParsed.data,
+        versionGroupId,
+        nextVersion,
+        inspected.detectedMimeType
+      );
+      if (client.storage && typeof client.storage.from === "function") {
+        const { error: uploadErr } = await client.storage.from(liveCfg.assetsBucket).upload(storagePath, bytes, {
+          contentType: inspected.detectedMimeType,
+          upsert: false
+        });
+        if (uploadErr) {
+          res.status(502).json({
+            error: "storage_upload_failed",
+            message: "Could not store illustration in private Supabase Storage."
+          });
+          return;
+        }
+      }
+      const { data: created, error } = await client.from("illustrations").insert({
+        book_id: idParsed.data,
+        user_id: req.user.id,
+        plan_page_id: parsed.data.plan_page_id ?? null,
+        collection_id: parsed.data.collection_id ?? null,
+        style_id: parsed.data.style_id ?? null,
+        character_ref_id: parsed.data.character_ref_id ?? null,
+        character_key: parsed.data.character_key ?? null,
+        title: parsed.data.title,
+        prompt: parsed.data.prompt,
+        negative_prompt: parsed.data.negative_prompt,
+        provider: "manual_upload",
+        model_name: "human_upload",
+        asset_kind: parsed.data.asset_kind,
+        placement_mode: parsed.data.placement_mode,
+        storage_path: storagePath,
+        mime_type: inspected.detectedMimeType,
+        width_px: inspected.widthPx,
+        height_px: inspected.heightPx,
+        file_size_bytes: bytes.length,
+        resolution_dpi: validationReport.estimatedPrintDpi,
+        version_group_id: versionGroupId,
+        version_number: nextVersion,
+        parent_illustration_id: parsed.data.parent_illustration_id ?? null,
+        action_type: "upload",
+        approval_status: "draft",
+        is_current_approved: false,
+        provenance: "human_created",
+        validation_report: validationReport,
+        sha256_hash: sha256Hash,
+        tags: parsed.data.tags
+      }).select("*").single();
+      if (error || !created) {
+        res.status(500).json({ error: "illustration_save_failed", message: "Could not record uploaded illustration." });
+        return;
+      }
+      const [enriched] = await attachSignedUrls(client, [created]);
+      res.status(201).json({ illustration: enriched, validationReport });
+    }
+  );
+  app.post(
+    "/api/books/:id/illustrations/generate",
+    imageGenerationLimiter,
+    auth,
+    async (req, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      if (!idParsed.success) {
+        res.status(400).json({ error: "invalid_id", message: "Invalid book ID." });
+        return;
+      }
+      const parsed = illustrationGenerateRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: "validation_failed",
+          message: "Invalid illustration generation request.",
+          issues: parsed.error.flatten().fieldErrors
+        });
+        return;
+      }
+      const client = getClient(req.accessToken);
+      if (!client) {
+        res.status(503).json({ error: "supabase_not_configured" });
+        return;
+      }
+      const { data: book } = await client.from("books").select("*").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+      if (!book) {
+        res.status(404).json({ error: "not_found", message: "Book not found or access denied." });
+        return;
+      }
+      if (parsed.data.plan_page_id) {
+        const { data: plan } = await client.from("book_plans").select("pages").eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+        const planPages = Array.isArray(plan?.pages) ? plan.pages : [];
+        if (!planPages.some((p) => p.id === parsed.data.plan_page_id)) {
+          res.status(404).json({
+            error: "plan_page_not_found",
+            message: "The requested page does not belong to this book\u2019s plan."
+          });
+          return;
+        }
+      }
+      const usage = await fetchDailyImageUsage(client, req.user.id, idParsed.data);
+      const limitCheck = evaluateImageUsageLimits(usage);
+      if (!limitCheck.allowed) {
+        res.status(429).json({
+          error: limitCheck.error,
+          message: limitCheck.message,
+          usage: { ...usage, ...limitCheck.limits }
+        });
+        return;
+      }
+      const adapter = getImageProvider();
+      if (!adapter.isConfigured()) {
+        res.status(503).json({
+          error: "provider_not_configured",
+          message: "No AI image provider is configured on the server (set AI_IMAGE_PROVIDER=gemini and a paid GEMINI_API_KEY / AI_IMAGE_API_KEY). Manual image upload works without any paid API."
+        });
+        return;
+      }
+      let styleRow = null;
+      if (parsed.data.style_id) {
+        const { data: st } = await client.from("illustration_styles").select("*").eq("id", parsed.data.style_id).eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+        if (!st) {
+          res.status(404).json({ error: "style_not_found", message: "Style profile does not belong to this book." });
+          return;
+        }
+        styleRow = st;
+      }
+      let charRefRow = null;
+      if (parsed.data.character_ref_id) {
+        const { data: cr } = await client.from("character_visual_references").select("*").eq("id", parsed.data.character_ref_id).eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+        if (!cr) {
+          res.status(404).json({ error: "character_ref_not_found", message: "Character reference does not belong to this book." });
+          return;
+        }
+        charRefRow = cr;
+      }
+      let versionGroupId = crypto2.randomUUID();
+      let nextVersion = 1;
+      let referenceImage = null;
+      const liveCfg = getServerConfig();
+      if (parsed.data.parent_illustration_id) {
+        const { data: parent } = await client.from("illustrations").select("*").eq("id", parsed.data.parent_illustration_id).eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+        if (!parent) {
+          res.status(404).json({ error: "parent_not_found", message: "Parent illustration does not belong to this book." });
+          return;
+        }
+        versionGroupId = String(parent.version_group_id || parent.id);
+        const { data: groupRows } = await client.from("illustrations").select("version_number").eq("book_id", idParsed.data).eq("version_group_id", versionGroupId).eq("user_id", req.user.id).order("version_number", { ascending: false }).limit(1);
+        nextVersion = Array.isArray(groupRows) && groupRows[0]?.version_number ? groupRows[0].version_number + 1 : 2;
+        if (parsed.data.action !== "generate" && parsed.data.action !== "regenerate" && parsed.data.action !== "alternative" && typeof parent.storage_path === "string" && client.storage && typeof client.storage.from === "function") {
+          try {
+            const { data: blob } = await client.storage.from(liveCfg.assetsBucket).download(parent.storage_path);
+            if (blob && typeof blob.arrayBuffer === "function") {
+              const buf = Buffer.from(await blob.arrayBuffer());
+              const check = inspectImageBytes(buf, void 0, liveCfg.aiImageMaxUploadBytes);
+              if (check.valid && check.detectedMimeType) {
+                referenceImage = {
+                  base64Data: buf.toString("base64"),
+                  mimeType: check.detectedMimeType
+                };
+              }
+            }
+          } catch {
+          }
+        }
+      }
+      const { data: hashRows } = await client.from("illustrations").select("sha256_hash").eq("book_id", idParsed.data).eq("user_id", req.user.id);
+      const existingHashes = (Array.isArray(hashRows) ? hashRows : []).map((r) => r.sha256_hash).filter((h) => Boolean(h));
+      try {
+        const result = await runIllustrationGeneration({
+          adapter,
+          book,
+          action: parsed.data.action,
+          placementMode: parsed.data.placement_mode,
+          aspectRatio: parsed.data.aspect_ratio,
+          imageSize: parsed.data.image_size,
+          promptSpec: parsed.data.prompt_spec,
+          customPromptOverride: parsed.data.custom_prompt_override,
+          negativePrompt: parsed.data.negative_prompt,
+          style: styleRow,
+          characterRef: charRefRow,
+          referenceImage,
+          existingHashesInBook: existingHashes
+        });
+        const storagePath = buildSafeStorageObjectPath(
+          req.user.id,
+          idParsed.data,
+          versionGroupId,
+          nextVersion,
+          result.mimeType
+        );
+        if (client.storage && typeof client.storage.from === "function") {
+          const { error: uploadErr } = await client.storage.from(liveCfg.assetsBucket).upload(storagePath, result.bytes, {
+            contentType: result.mimeType,
+            upsert: false
+          });
+          if (uploadErr) {
+            res.status(502).json({
+              error: "storage_upload_failed",
+              message: "Generated illustration could not be stored in private Supabase Storage."
+            });
+            return;
+          }
+        }
+        const { data: genRow } = await client.from("ai_generations").insert({
+          user_id: req.user.id,
+          book_id: idParsed.data,
+          task_type: "image_generation",
+          action_type: parsed.data.action,
+          plan_page_id: parsed.data.plan_page_id ?? null,
+          provider: result.provider,
+          model_name: result.model,
+          prompt_summary: `${parsed.data.title} (${parsed.data.action}, ${parsed.data.aspect_ratio}, ${parsed.data.image_size})`,
+          estimated_cost_usd: result.estimatedCostUsd,
+          duration_ms: result.durationMs,
+          safety_status: result.validationReport.status,
+          status: "completed",
+          output_metadata: {
+            width_px: result.widthPx,
+            height_px: result.heightPx,
+            mime_type: result.mimeType,
+            attempts: result.attempts
+          }
+        }).select("*").single();
+        const { data: created, error: saveErr } = await client.from("illustrations").insert({
+          book_id: idParsed.data,
+          user_id: req.user.id,
+          plan_page_id: parsed.data.plan_page_id ?? null,
+          collection_id: parsed.data.collection_id ?? null,
+          style_id: parsed.data.style_id ?? null,
+          style_snapshot: styleRow ? { ...styleRow } : {},
+          character_ref_id: parsed.data.character_ref_id ?? null,
+          character_key: parsed.data.character_key ?? charRefRow?.character_key ?? null,
+          title: parsed.data.title,
+          prompt: result.composedPrompt,
+          negative_prompt: result.composedNegativePrompt,
+          prompt_spec: parsed.data.prompt_spec,
+          style_preset: String(styleRow?.name ?? ""),
+          provider: result.provider,
+          model_name: result.model,
+          asset_kind: parsed.data.asset_kind,
+          placement_mode: parsed.data.placement_mode,
+          aspect_ratio: parsed.data.aspect_ratio,
+          image_size: parsed.data.image_size,
+          storage_path: storagePath,
+          mime_type: result.mimeType,
+          width_px: result.widthPx,
+          height_px: result.heightPx,
+          file_size_bytes: result.fileSizeBytes,
+          resolution_dpi: result.validationReport.estimatedPrintDpi,
+          estimated_cost_usd: result.estimatedCostUsd,
+          version_group_id: versionGroupId,
+          version_number: nextVersion,
+          parent_illustration_id: parsed.data.parent_illustration_id ?? null,
+          action_type: parsed.data.action,
+          approval_status: "draft",
+          is_current_approved: false,
+          provenance: "ai_generated",
+          validation_report: result.validationReport,
+          sha256_hash: result.sha256Hash,
+          generation_id: genRow?.id ?? null,
+          tags: parsed.data.tags
+        }).select("*").single();
+        if (saveErr || !created) {
+          res.status(500).json({ error: "illustration_save_failed", message: "Generated image metadata could not be saved." });
+          return;
+        }
+        const [enriched] = await attachSignedUrls(client, [created]);
+        res.status(201).json({
+          illustration: enriched,
+          generation: genRow ?? null,
+          validationReport: result.validationReport
+        });
+      } catch (err) {
+        const provErr = err instanceof ImageProviderError ? err : new ImageProviderError(
+          "provider_unavailable",
+          "The AI image provider encountered an unexpected error.",
+          502
+        );
+        await client.from("ai_generations").insert({
+          user_id: req.user.id,
+          book_id: idParsed.data,
+          task_type: "image_generation",
+          action_type: parsed.data.action,
+          plan_page_id: parsed.data.plan_page_id ?? null,
+          provider: adapter.name,
+          model_name: adapter.model,
+          prompt_summary: `Failed: ${parsed.data.title} (${parsed.data.action})`,
+          safety_status: "pending",
+          status: "failed",
+          error_code: provErr.code,
+          error_message: provErr.message
+        });
+        res.status(provErr.statusCode).json({ error: provErr.code, message: provErr.message });
+      }
+    }
+  );
+  app.post(
+    "/api/books/:id/illustrations/:illustrationId/status",
+    writeLimiter,
+    auth,
+    async (req, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const illParsed = uuidParamSchema.safeParse(req.params.illustrationId);
+      if (!idParsed.success || !illParsed.success) {
+        res.status(400).json({ error: "invalid_id" });
+        return;
+      }
+      const parsed = illustrationStatusActionSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: "validation_failed", issues: parsed.error.flatten().fieldErrors });
+        return;
+      }
+      const client = getClient(req.accessToken);
+      if (!client) {
+        res.status(503).json({ error: "supabase_not_configured" });
+        return;
+      }
+      const { data: book } = await client.from("books").select("*").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+      if (!book) {
+        res.status(404).json({ error: "not_found", message: "Book not found or access denied." });
+        return;
+      }
+      const { data: ill } = await client.from("illustrations").select("*").eq("id", illParsed.data).eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+      if (!ill) {
+        res.status(404).json({ error: "not_found", message: "Illustration not found or access denied." });
+        return;
+      }
+      if (parsed.data.action === "reject" || parsed.data.action === "in_review") {
+        const nextStatus = parsed.data.action === "reject" ? "rejected" : "in_review";
+        const { data: updated, error } = await client.from("illustrations").update({ approval_status: nextStatus, is_current_approved: false }).eq("id", ill.id).eq("book_id", idParsed.data).eq("user_id", req.user.id).select("*").single();
+        if (error || !updated) {
+          res.status(500).json({ error: "update_failed" });
+          return;
+        }
+        res.json({ illustration: updated });
+        return;
+      }
+      if ((ill.validation_report?.errorCount ?? 0) > 0) {
+        res.status(422).json({
+          error: "image_qc_failed",
+          message: "This illustration has unresolved technical QC errors and cannot be approved.",
+          validationReport: ill.validation_report
+        });
+        return;
+      }
+      const targetPlanPageId = parsed.data.plan_page_id ?? ill.plan_page_id ?? null;
+      const placementMode = parsed.data.placement_mode ?? ill.placement_mode ?? "half_page";
+      let pageNumber = 1;
+      let pageTitle = ill.title;
+      if (targetPlanPageId) {
+        const { data: plan } = await client.from("book_plans").select("pages").eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+        const planPage = (Array.isArray(plan?.pages) ? plan.pages : []).find(
+          (p) => p.id === targetPlanPageId
+        );
+        if (!planPage) {
+          res.status(404).json({
+            error: "plan_page_not_found",
+            message: "The requested page does not belong to this book\u2019s plan."
+          });
+          return;
+        }
+        pageNumber = planPage.page_number;
+        pageTitle = planPage.title || ill.title;
+      }
+      const marginIn = Math.max(0.5, getGutterMarginIn(book.target_page_count));
+      const element = convertIllustrationToPageElement({
+        title: ill.title,
+        trimSize: book.trim_size,
+        bleedConfig: book.bleed_config === "bleed" ? "bleed" : "no_bleed",
+        marginIn,
+        placementMode,
+        widthPx: typeof ill.width_px === "number" ? ill.width_px : null,
+        heightPx: typeof ill.height_px === "number" ? ill.height_px : null
+      });
+      const { data: rpcResult, error: rpcError } = await client.rpc("accept_illustration_to_page", {
+        p_book_id: idParsed.data,
+        p_illustration_id: ill.id,
+        p_plan_page_id: targetPlanPageId,
+        p_page_number: pageNumber,
+        p_page_title: pageTitle,
+        p_placement_mode: placementMode,
+        p_element: targetPlanPageId ? element : null
+      });
+      if (rpcError || !rpcResult) {
+        res.status(500).json({ error: "approve_failed", message: rpcError?.message || "Could not approve illustration." });
+        return;
+      }
+      res.json(rpcResult);
+    }
+  );
+  app.post(
+    "/api/books/:id/illustrations/:illustrationId/signed-url",
+    auth,
+    async (req, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const illParsed = uuidParamSchema.safeParse(req.params.illustrationId);
+      if (!idParsed.success || !illParsed.success) {
+        res.status(400).json({ error: "invalid_id" });
+        return;
+      }
+      const client = getClient(req.accessToken);
+      if (!client) {
+        res.status(503).json({ error: "supabase_not_configured" });
+        return;
+      }
+      const { data: ill } = await client.from("illustrations").select("id, storage_path").eq("id", illParsed.data).eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+      if (!ill) {
+        res.status(404).json({ error: "not_found" });
+        return;
+      }
+      const { data, error } = await client.storage.from(getServerConfig().assetsBucket).createSignedUrl(ill.storage_path, 3600);
+      if (error || !data?.signedUrl) {
+        res.status(502).json({ error: "signed_url_failed", message: "Could not generate signed URL." });
+        return;
+      }
+      res.json({ signedUrl: data.signedUrl, expiresInSeconds: 3600 });
+    }
+  );
+  app.delete(
+    "/api/books/:id/illustrations/:illustrationId",
+    writeLimiter,
+    auth,
+    async (req, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const illParsed = uuidParamSchema.safeParse(req.params.illustrationId);
+      if (!idParsed.success || !illParsed.success) {
+        res.status(400).json({ error: "invalid_id" });
+        return;
+      }
+      const client = getClient(req.accessToken);
+      if (!client) {
+        res.status(503).json({ error: "supabase_not_configured" });
+        return;
+      }
+      const { data: ill } = await client.from("illustrations").select("id, storage_path, approval_status, is_current_approved").eq("id", illParsed.data).eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+      if (!ill) {
+        res.status(404).json({ error: "not_found" });
+        return;
+      }
+      if (ill.approval_status === "approved" || ill.is_current_approved) {
+        res.status(409).json({
+          error: "cannot_delete_approved",
+          message: "Approved illustrations cannot be deleted directly. Reject or supersede with a new version first."
+        });
+        return;
+      }
+      const { error } = await client.from("illustrations").delete().eq("id", ill.id).eq("book_id", idParsed.data).eq("user_id", req.user.id);
+      if (error) {
+        res.status(500).json({ error: "delete_failed" });
+        return;
+      }
+      if (client.storage && typeof client.storage.from === "function" && ill.storage_path) {
+        await client.storage.from(getServerConfig().assetsBucket).remove([ill.storage_path]).catch(() => void 0);
+      }
+      res.json({ ok: true });
+    }
+  );
+  app.get("/api/books/:id/illustrations/usage", auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { data: ownedBook } = await client.from("books").select("id").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+    if (!ownedBook) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    const [usage, { data: history }] = await Promise.all([
+      fetchDailyImageUsage(client, req.user.id, idParsed.data),
+      client.from("ai_generations").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).order("created_at", { ascending: false }).limit(50)
+    ]);
+    const imageHistory = (Array.isArray(history) ? history : []).filter(
+      (r) => r.task_type === "image_generation"
+    );
+    const limitStatus = evaluateImageUsageLimits(usage);
+    res.json({
+      usage: { ...usage, ...limitStatus.limits },
+      provider: getImageProviderDescriptor(),
+      history: imageHistory
+    });
   });
   app.use("/api", (_req, res) => {
     res.status(404).json({ error: "not_found", message: "API endpoint not found." });

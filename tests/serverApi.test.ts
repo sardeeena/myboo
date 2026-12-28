@@ -18,17 +18,19 @@ async function withServer<T>(fn: (baseUrl: string) => Promise<T>): Promise<T> {
 }
 
 describe('Server API Security & Config Boundaries', () => {
-  it('never leaks private secret keys in public config projection', () => {
+  it('never leaks private secret keys or service-role metadata in public config projection', () => {
     const cfg = {
       ...getServerConfig(),
-      supabaseServiceRoleKey: 'super-secret-service-role-key-value',
       geminiApiKey: 'secret-gemini-api-key-value',
       aiImageApiKey: 'secret-image-api-key-value',
     };
-    const serialized = JSON.stringify(buildPublicStatus(cfg));
-    assert.equal(serialized.includes('super-secret-service-role-key-value'), false);
+    const publicStatus = buildPublicStatus(cfg);
+    const serialized = JSON.stringify(publicStatus);
     assert.equal(serialized.includes('secret-gemini-api-key-value'), false);
     assert.equal(serialized.includes('secret-image-api-key-value'), false);
+    assert.equal(serialized.includes('hasServiceRoleKey'), false);
+    assert.equal(serialized.includes('serviceRole'), false);
+    assert.equal(publicStatus.supabase.authModel, 'user_jwt_rls');
   });
 
   it('serves health and safe config status endpoints', async () => {

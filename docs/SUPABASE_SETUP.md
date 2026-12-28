@@ -25,9 +25,15 @@ MyBoo Book Studio uses **Supabase** exclusively for PostgreSQL persistence, user
    - `public.book_continuity` (Continuity Bible with composite owner FK and RLS).
    - `public.writer_drafts` (immutable versioned page drafts with single-accepted unique partial index, safety reports, reading metrics, provenance, composite owner FKs, and no DELETE policy).
    - Atomic `public.accept_writer_draft_to_page(...)` RPC (`SECURITY INVOKER`, `SET search_path = ''`) syncing accepted drafts into deterministic `public.book_pages` + `public.page_elements` rows.
-6. Verify that all **20 tables** exist in **Table Editor** with **RLS enabled**:
-   `profiles`, `projects`, `books`, `templates`, `book_pages`, `page_elements`, `characters`, `illustrations`, `ai_generations`, `validation_reports`, `project_versions`, `project_activities`, `exports`, `research_collections`, `research_records`, `book_plans`, `book_plan_approvals`, `book_continuity`, `writer_drafts`, `publishing_metadata`.
-7. Verify in **Storage** that two **private** buckets exist with `SELECT`, `INSERT`, `UPDATE`, and `DELETE` owner policies using `public.owns_book_storage_path(name)`:
+6. Paste and execute **`supabase/migrations/0005_phase5_illustration_lab.sql`**. This adds:
+   - `public.illustration_collections` (book-scoped asset folders with RLS).
+   - `public.illustration_styles` (book-level style profiles with RLS).
+   - `public.character_visual_references` (immutable versioned character references linked to the Continuity Bible, single-approved partial unique index, no DELETE policy).
+   - Extended `public.illustrations` columns (`plan_page_id`, `collection_id`, `style_id`, `style_snapshot`, `character_ref_id`, `character_key`, `asset_kind`, `placement_mode`, `aspect_ratio`, `image_size`, `resolution_dpi`, `version_group_id`, `version_number`, `parent_illustration_id`, `action_type`, `prompt_spec`, `negative_prompt`, `is_current_approved`, `validation_report`, `sha256_hash`, `generation_id`, `error_message`, `tags`) plus composite same-user/same-book FKs and DELETE policy refusing approved assets.
+   - Atomic `public.approve_character_reference(uuid, uuid)` and `public.accept_illustration_to_page(...)` RPCs (`SECURITY INVOKER`, `SET search_path = ''`) preserving editable text layers in `page_elements`.
+7. Verify that all **23 tables** exist in **Table Editor** with **RLS enabled**:
+   `profiles`, `projects`, `books`, `templates`, `book_pages`, `page_elements`, `characters`, `illustrations`, `illustration_collections`, `illustration_styles`, `character_visual_references`, `ai_generations`, `validation_reports`, `project_versions`, `project_activities`, `exports`, `research_collections`, `research_records`, `book_plans`, `book_plan_approvals`, `book_continuity`, `writer_drafts`, `publishing_metadata`.
+8. Verify in **Storage** that two **private** buckets exist with `SELECT`, `INSERT`, `UPDATE`, and `DELETE` owner policies using `public.owns_book_storage_path(name)`:
    - `book-assets` (images up to 15 MB)
    - `book-exports` (PDF/ZIP files up to 100 MB)
 
@@ -38,6 +44,8 @@ MyBoo Book Studio uses **Supabase** exclusively for PostgreSQL persistence, user
 
 ## 4. Configure Environment Variables
 
+MyBoo Book Studio uses **user-scoped Supabase JWTs + PostgreSQL RLS** exclusively — no `SUPABASE_SERVICE_ROLE_KEY` is required or read by the server.
+
 Copy `.env.example` to `.env` locally (or add secrets in your hosting environment):
 
 ```env
@@ -46,23 +54,39 @@ VITE_SUPABASE_ANON_KEY=YOUR_ANON_KEY
 
 SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co
 SUPABASE_ANON_KEY=YOUR_ANON_KEY
-# Keep service-role and AI keys strictly server-side — never prefix with VITE_
-SUPABASE_SERVICE_ROLE_KEY=YOUR_SERVICE_ROLE_KEY
+
+# Keep AI keys strictly server-side — never prefix with VITE_
 GEMINI_API_KEY=YOUR_GEMINI_API_KEY
+AI_TEXT_PROVIDER=gemini
 AI_TEXT_MODEL=gemini-helium
 AI_MAX_GENERATIONS_PER_USER_DAY=120
 AI_MAX_GENERATIONS_PER_BOOK_DAY=50
 AI_MAX_DAILY_COST_USD=5.00
+
+# Optional paid server-side image provider (leave unconfigured for manual upload only)
+AI_IMAGE_PROVIDER=unconfigured
+AI_IMAGE_MODEL=gemini-3.1-flash-lite-image
+AI_IMAGE_API_KEY=YOUR_PAID_IMAGE_API_KEY
+AI_MAX_IMAGES_PER_USER_DAY=60
+AI_MAX_IMAGES_PER_BOOK_DAY=30
+AI_MAX_DAILY_IMAGE_COST_USD=10.00
+# Optional per-image estimate in USD (leave unset if unknown — never guessed)
+# AI_IMAGE_COST_PER_IMAGE_USD=0.04
+AI_IMAGE_TIMEOUT_MS=90000
+AI_IMAGE_MAX_RETRIES=1
+AI_IMAGE_MAX_UPLOAD_BYTES=15728640
 ```
 
 Restart the development server after updating environment variables.
 
-## 5. Verify Connection
+## 5. Verify Connection & Staging Checks
 
 Open **Settings** inside MyBoo Book Studio:
 - Status should switch from **Local Development Mode** to **Supabase Connected**.
+- Auth model should display **User JWT + RLS**.
 - Create an account or sign in using the Authentication panel.
 - Create a book project and verify it appears inside `public.books` in Supabase.
+- In staging, test uploading a PNG in Illustration Lab, confirm the object lands under `{user_id}/{book_id}/illustrations/...` in private `book-assets`, verify a signed URL loads, and verify a second user cannot read or delete it.
 
 ## 6. Optional Sample Data
 
@@ -70,7 +94,8 @@ Do not run `supabase/seed.sql` in production without replacing `:USER_ID` with a
 
 ## 7. Security Checklist Before Launch
 
-- Confirm RLS is enabled on all 20 tables in `public`.
+- Confirm RLS is enabled on all 23 tables in `public`.
 - Confirm `book-assets` and `book-exports` remain **Private**.
-- Confirm `SUPABASE_SERVICE_ROLE_KEY` is never exposed to client code or committed to Git.
+- Confirm AI keys (`GEMINI_API_KEY`, `AI_IMAGE_API_KEY`) are never exposed to client code or committed to Git.
+- Verify no unused service-role keys are placed in app hosting environment variables.
 - Rotate any key immediately if it is accidentally leaked.

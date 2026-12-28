@@ -1,5 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
-import { getServerConfig } from './config.ts';
+import { getImageCapabilitiesForModel, getServerConfig, type ImageProviderCapabilities } from './config.ts';
 import {
   estimateTokens,
   writerPageContentSchema,
@@ -8,6 +8,12 @@ import {
   type WriterPageContent,
   type WriterTone,
 } from '../shared/writerSchemas.ts';
+import {
+  inspectImageBytes,
+  type AllowedImageMimeType,
+  type IllustrationAspectRatio,
+  type IllustrationSize,
+} from '../shared/illustrationSchemas.ts';
 
 /**
  * Provider-independent AI text and image generation adapters.
@@ -86,22 +92,53 @@ export interface TextProviderAdapter {
   ): Promise<StructuredPageGenerationResult>;
 }
 
+export class ImageProviderError extends Error {
+  readonly code:
+    | 'provider_not_configured'
+    | 'provider_auth_error'
+    | 'provider_rate_limited'
+    | 'provider_timeout'
+    | 'provider_unavailable'
+    | 'invalid_image_response'
+    | 'unsupported_capability';
+  readonly statusCode: number;
+
+  constructor(code: ImageProviderError['code'], message: string, statusCode: number) {
+    super(message);
+    this.name = 'ImageProviderError';
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+}
+
 export interface ImageGenerationRequest {
   prompt: string;
-  stylePreset: string;
-  aspectRatio: '1:1' | '3:4' | '4:3' | '16:9';
+  negativePrompt?: string;
+  aspectRatio: IllustrationAspectRatio;
+  imageSize?: IllustrationSize;
+  referenceImage?: {
+    base64Data: string;
+    mimeType: AllowedImageMimeType;
+  } | null;
+}
+
+export interface ImageGenerationResult {
+  bytes: Buffer;
+  mimeType: AllowedImageMimeType;
+  widthPx: number;
+  heightPx: number;
+  provider: string;
+  model: string;
+  durationMs: number;
+  attempts: number;
 }
 
 export interface ImageProviderAdapter {
   readonly name: string;
+  readonly model: string;
+  readonly capabilities: ImageProviderCapabilities;
   isConfigured(): boolean;
-  generate(request: ImageGenerationRequest): Promise<{
-    bytes: Buffer;
-    mimeType: string;
-    provider: string;
-    model: string;
-    estimatedCostUsd?: number;
-  }>;
+  generate(request: ImageGenerationRequest): Promise<ImageGenerationResult>;
 }
 
 const ACTION_DIRECTIVES: Record<WriterAction, string> = {
@@ -487,13 +524,242 @@ export function getTextProviderDescriptor(): {
   };
 }
 
+function mapImageProviderError(err: unknown): ImageProviderError {
+  if (err instanceof ImageProviderError) return err;
+  const status =
+    typeof err === 'object' && err !== null && 'status' in err && typeof err.status === 'number'
+      ? err.status
+      : undefined;
+  const rawMsg = err instanceof Error ? err.message : String(err);
+
+  if (status === 401 || status === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(rawMsg)) {
+    return new ImageProviderError(
+      'provider_auth_error',
+      'The AI image provider rejected the server API key. Verify AI_IMAGE_API_KEY / GEMINI_API_KEY and billing tier.',
+      502,
+    );
+  }
+  if (status === 429 || /RESOURCE_EXHAUSTED|rate limit|quota/i.test(rawMsg)) {
+    return new ImageProviderError(
+      'provider_rate_limited',
+      'The AI image provider rate limit or quota was reached. Note that Gemini image models require a paid API tier.',
+      429,
+    );
+  }
+  if (/timeout|aborted|ETIMEDOUT/i.test(rawMsg)) {
+    return new ImageProviderError(
+      'provider_timeout',
+      'The AI image provider timed out before returning an image. No existing asset was overwritten.',
+      504,
+    );
+  }
+  return new ImageProviderError(
+    'provider_unavailable',
+    'The AI image provider failed to generate the illustration. No existing asset was overwritten.',
+    502,
+  );
+}
+
+function isRetryableImageError(err: ImageProviderError): boolean {
+  return err.code === 'provider_timeout' || err.code === 'provider_unavailable';
+}
+
+export class UnconfiguredImageProviderAdapter implements ImageProviderAdapter {
+  readonly name = 'unconfigured';
+  readonly model = 'none';
+  readonly capabilities: ImageProviderCapabilities = getImageCapabilitiesForModel('unconfigured', 'none');
+
+  isConfigured(): boolean {
+    return false;
+  }
+
+  async generate(): Promise<ImageGenerationResult> {
+    throw new ImageProviderError(
+      'provider_not_configured',
+      'No AI image provider is configured on the server (set AI_IMAGE_PROVIDER=gemini and a paid GEMINI_API_KEY / AI_IMAGE_API_KEY). Manual image upload works without any paid API.',
+      503,
+    );
+  }
+}
+
+export class GeminiImageProviderAdapter implements ImageProviderAdapter {
+  readonly name = 'gemini';
+  readonly model: string;
+  readonly capabilities: ImageProviderCapabilities;
+  private readonly apiKey: string;
+  private readonly timeoutMs: number;
+  private readonly maxRetries: number;
+  private readonly maxUploadBytes: number;
+
+  constructor(
+    apiKey: string,
+    model: string,
+    options?: { timeoutMs?: number; maxRetries?: number; maxUploadBytes?: number },
+  ) {
+    this.apiKey = apiKey;
+    this.model = model;
+    this.timeoutMs = options?.timeoutMs ?? 90000;
+    this.maxRetries = Math.min(3, Math.max(0, options?.maxRetries ?? 1));
+    this.maxUploadBytes = options?.maxUploadBytes ?? 15 * 1024 * 1024;
+    this.capabilities = getImageCapabilitiesForModel('gemini', model);
+  }
+
+  isConfigured(): boolean {
+    return Boolean(this.apiKey && this.apiKey.trim().length > 0);
+  }
+
+  async generate(request: ImageGenerationRequest): Promise<ImageGenerationResult> {
+    if (!this.isConfigured()) {
+      throw new ImageProviderError(
+        'provider_not_configured',
+        'No server-side Gemini image API key is configured. Use manual upload or configure GEMINI_API_KEY / AI_IMAGE_API_KEY.',
+        503,
+      );
+    }
+
+    if (!this.capabilities.aspectRatios.includes(request.aspectRatio)) {
+      throw new ImageProviderError(
+        'unsupported_capability',
+        `Aspect ratio "${request.aspectRatio}" is not supported by model "${this.model}".`,
+        400,
+      );
+    }
+
+    const requestedSize = request.imageSize ?? '1K';
+    const supportsSizes = this.model === 'gemini-nano-banana-3' || this.model === 'gemini-3-pro-image';
+    if (requestedSize !== '1K' && !supportsSizes) {
+      throw new ImageProviderError(
+        'unsupported_capability',
+        `Model "${this.model}" only supports 1K resolution. Switch AI_IMAGE_MODEL to gemini-nano-banana-3 for 2K/4K output.`,
+        400,
+      );
+    }
+
+    const ai = new GoogleGenAI({
+      apiKey: this.apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+
+    const inputPayload = request.referenceImage
+      ? [
+          {
+            type: 'image' as const,
+            data: request.referenceImage.base64Data,
+            mime_type: request.referenceImage.mimeType,
+          },
+          {
+            type: 'text' as const,
+            text: request.prompt,
+          },
+        ]
+      : request.prompt;
+
+    const responseFormat: {
+      type: 'image';
+      aspect_ratio: string;
+      image_size?: '1K' | '2K' | '4K';
+    } = supportsSizes
+      ? {
+          type: 'image',
+          aspect_ratio: request.aspectRatio,
+          image_size: requestedSize,
+        }
+      : {
+          type: 'image',
+          aspect_ratio: request.aspectRatio,
+        };
+
+    const startedAt = Date.now();
+    let lastError: ImageProviderError | null = null;
+
+    for (let attempt = 1; attempt <= this.maxRetries + 1; attempt += 1) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const timeoutPromise = new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error('Request timeout exceeded'));
+          }, this.timeoutMs);
+        });
+
+        const interactionPromise = ai.interactions.create({
+          model: this.model,
+          input: inputPayload,
+          response_format: responseFormat,
+          store: false,
+        });
+
+        const interaction = await Promise.race([interactionPromise, timeoutPromise]);
+        const img = interaction.output_image;
+        if (!img?.data) {
+          throw new ImageProviderError(
+            'invalid_image_response',
+            'The AI image provider did not return image bytes. No asset was saved.',
+            502,
+          );
+        }
+
+        const bytes = Buffer.from(img.data, 'base64');
+        const inspected = inspectImageBytes(bytes, undefined, this.maxUploadBytes);
+        if (!inspected.valid || !inspected.detectedMimeType || !inspected.widthPx || !inspected.heightPx) {
+          throw new ImageProviderError(
+            'invalid_image_response',
+            inspected.error ?? 'Returned image data was invalid or unreadable.',
+            502,
+          );
+        }
+
+        return {
+          bytes,
+          mimeType: inspected.detectedMimeType,
+          widthPx: inspected.widthPx,
+          heightPx: inspected.heightPx,
+          provider: this.name,
+          model: this.model,
+          durationMs: Date.now() - startedAt,
+          attempts: attempt,
+        };
+      } catch (err) {
+        const mapped = mapImageProviderError(err);
+        lastError = mapped;
+        if (attempt <= this.maxRetries && isRetryableImageError(mapped)) {
+          await new Promise((r) => setTimeout(r, 400 * attempt));
+          continue;
+        }
+        throw mapped;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+
+    throw lastError ?? new ImageProviderError('provider_unavailable', 'Image generation failed.', 502);
+  }
+}
+
+export function createConfiguredImageProvider(): ImageProviderAdapter {
+  const cfg = getServerConfig();
+  if (cfg.aiImageProvider === 'gemini') {
+    return new GeminiImageProviderAdapter(cfg.aiImageApiKey, cfg.aiImageModel, {
+      timeoutMs: cfg.aiImageTimeoutMs,
+      maxRetries: cfg.aiImageMaxRetries,
+      maxUploadBytes: cfg.aiImageMaxUploadBytes,
+    });
+  }
+  return new UnconfiguredImageProviderAdapter();
+}
+
 export function getImageProviderDescriptor(): {
   name: string;
+  model: string;
   configured: boolean;
+  capabilities: ImageProviderCapabilities;
 } {
   const cfg = getServerConfig();
+  const configured =
+    cfg.aiImageProvider === 'gemini' && Boolean(cfg.aiImageApiKey && cfg.aiImageApiKey.trim().length > 0);
   return {
     name: cfg.aiImageProvider,
-    configured: cfg.aiImageProvider !== 'unconfigured' && Boolean(cfg.aiImageApiKey),
+    model: cfg.aiImageModel,
+    configured,
+    capabilities: getImageCapabilitiesForModel(cfg.aiImageProvider, cfg.aiImageModel),
   };
 }

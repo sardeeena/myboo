@@ -11,6 +11,7 @@ import { AIWriterView } from './modules/AIWriterView.tsx';
 import { BookPlannerView } from './modules/BookPlannerView.tsx';
 import { BookWorkspaceView } from './modules/BookWorkspaceView.tsx';
 import { DashboardView } from './modules/DashboardView.tsx';
+import { IllustrationLabView } from './modules/IllustrationLabView.tsx';
 import { MyBooksView } from './modules/MyBooksView.tsx';
 import { PhaseWorkspaceView } from './modules/PhaseWorkspaceView.tsx';
 import { ResearchLabView } from './modules/ResearchLabView.tsx';
@@ -37,6 +38,7 @@ function StudioShell() {
     if (activeNav === 'research') return <ResearchLabView />;
     if (activeNav === 'planner') return <BookPlannerView />;
     if (activeNav === 'writer') return <AIWriterView />;
+    if (activeNav === 'illustrations') return <IllustrationLabView />;
     if (activeNav === 'settings') return <SettingsView />;
     if (currentModule) return <PhaseWorkspaceView module={currentModule} />;
     return <DashboardView />;

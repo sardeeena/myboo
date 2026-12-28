@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   ClipboardCheck,
   History,
+  Image as ImageIcon,
   Lock,
   Plus,
   RotateCcw,
@@ -603,6 +604,14 @@ export function AIWriterView() {
             <ClipboardCheck className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Book Planner</span>
           </button>
+          <button
+            type="button"
+            onClick={() => setActiveNav('illustrations')}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-ink border border-border-strong rounded hover:bg-cream cursor-pointer"
+          >
+            <ImageIcon className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Illustration Lab</span>
+          </button>
           {hasAnyDirty && (
             <span className="text-xs font-medium text-amber-accent px-2 py-1">
               Unsaved changes
@@ -1073,8 +1082,15 @@ export function AIWriterView() {
                       />
                     </label>
                     <label className="space-y-1">
-                      <span className="text-[11px] font-medium text-ink-muted">
-                        Illustration cue (handoff to Phase 5)
+                      <span className="flex items-center justify-between text-[11px] font-medium text-ink-muted">
+                        <span>Illustration cue (handoff to Phase 5)</span>
+                        <button
+                          type="button"
+                          onClick={() => setActiveNav('illustrations')}
+                          className="text-amber-deep hover:underline cursor-pointer"
+                        >
+                          Open Illustration Lab
+                        </button>
                       </span>
                       <textarea
                         rows={2}
