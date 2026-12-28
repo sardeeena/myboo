@@ -1,10 +1,25 @@
 /**
- * Official Amazon KDP print specification calculator & validator.
- * Source: kdp.amazon.com help documentation (paperback & case laminate hardcover specs).
+ * Versioned Amazon KDP print specification calculator & validator.
+ *
+ * Official sources:
+ * - https://kdp.amazon.com/en_US/help/topic/G201834180 (Paperback & Hardcover Specs)
+ * - https://kdp.amazon.com/en_US/help/topic/GVBQ3CMEQW3W2VL6 (Trim Size, Bleed, Margins)
+ * - https://kdp.amazon.com/cover-templates (Official Cover Calculator & Templates)
  *
  * IMPORTANT: Always verify final print-ready files against Amazon KDP's official
- * Print Cover Calculator & Previewer before publishing.
+ * Print Cover Calculator & Previewer before publishing. Passing these checks does
+ * not guarantee Amazon approval.
  */
+
+export const KDP_RULESET_METADATA = {
+  version: 'kdp-print-rules-2026-12-28',
+  verifiedDate: '2026-12-28',
+  sourceUrls: [
+    'https://kdp.amazon.com/en_US/help/topic/G201834180',
+    'https://kdp.amazon.com/en_US/help/topic/GVBQ3CMEQW3W2VL6',
+    'https://kdp.amazon.com/cover-templates',
+  ],
+} as const;
 
 export type KdpBookFormat = 'paperback' | 'hardcover' | 'ebook';
 export type KdpInteriorType = 'black_and_white' | 'standard_color' | 'premium_color';
@@ -12,20 +27,77 @@ export type KdpPaperType = 'white' | 'cream';
 export type KdpInkType = 'black' | 'color';
 export type KdpBleedConfig = 'no_bleed' | 'bleed';
 
+export interface KdpPageRange {
+  min: number;
+  max: number;
+}
+
 export interface KdpTrimDefinition {
   value: string;
   label: string;
   widthIn: number;
   heightIn: number;
+  isLargeTrim: boolean;
+  /** Exact paperback page bounds per interior/paper combination; null means unsupported. */
+  paperbackLimits: {
+    black_and_white_white: KdpPageRange | null;
+    black_and_white_cream: KdpPageRange | null;
+    standard_color_white: KdpPageRange | null;
+    premium_color_white: KdpPageRange | null;
+  };
+  /** Exact hardcover (case laminate) page bounds per interior/paper combination; null means unsupported. */
+  hardcoverLimits: {
+    black_and_white_white: KdpPageRange | null;
+    black_and_white_cream: KdpPageRange | null;
+    standard_color_white: KdpPageRange | null;
+    premium_color_white: KdpPageRange | null;
+  };
   paperbackSupported: boolean;
   hardcoverSupported: boolean;
-  isLargeTrim: boolean;
 }
 
+const STANDARD_PAPERBACK_LIMITS = {
+  black_and_white_white: { min: 24, max: 828 },
+  black_and_white_cream: { min: 24, max: 776 },
+  standard_color_white: { min: 72, max: 600 },
+  premium_color_white: { min: 24, max: 828 },
+} as const;
+
+const WIDE_LETTER_PAPERBACK_LIMITS = {
+  black_and_white_white: { min: 24, max: 590 },
+  black_and_white_cream: { min: 24, max: 550 },
+  standard_color_white: { min: 72, max: 600 },
+  premium_color_white: { min: 24, max: 590 },
+} as const;
+
+const UNSUPPORTED_PAPERBACK_LIMITS = {
+  black_and_white_white: null,
+  black_and_white_cream: null,
+  standard_color_white: null,
+  premium_color_white: null,
+} as const;
+
 /**
- * Trim size definitions.
- * KDP classifies a paperback trim as "large" when width > 6.12" OR height > 9".
- * 8.25" x 11" is hardcover-only on KDP.
+ * Official KDP Hardcover (case laminate) does NOT support Standard Color.
+ * Only 5 standard trim sizes support hardcover, 75–550 pages.
+ */
+const SUPPORTED_HARDCOVER_LIMITS = {
+  black_and_white_white: { min: 75, max: 550 },
+  black_and_white_cream: { min: 75, max: 550 },
+  standard_color_white: null, // Unsupported by KDP for hardcover
+  premium_color_white: { min: 75, max: 550 },
+} as const;
+
+const UNSUPPORTED_HARDCOVER_LIMITS = {
+  black_and_white_white: null,
+  black_and_white_cream: null,
+  standard_color_white: null,
+  premium_color_white: null,
+} as const;
+
+/**
+ * Versioned trim catalog with exact per-trim, per-format, per-ink/paper limits.
+ * Large trim classification on KDP: width > 6.12" OR height > 9".
  */
 export const KDP_TRIM_CATALOG: KdpTrimDefinition[] = [
   {
@@ -33,81 +105,99 @@ export const KDP_TRIM_CATALOG: KdpTrimDefinition[] = [
     label: '5.5" × 8.5" (Digest)',
     widthIn: 5.5,
     heightIn: 8.5,
+    isLargeTrim: false,
     paperbackSupported: true,
     hardcoverSupported: true,
-    isLargeTrim: false,
+    paperbackLimits: STANDARD_PAPERBACK_LIMITS,
+    hardcoverLimits: SUPPORTED_HARDCOVER_LIMITS,
   },
   {
     value: '6x9',
     label: '6" × 9" (Compact Reader)',
     widthIn: 6,
     heightIn: 9,
+    isLargeTrim: false,
     paperbackSupported: true,
     hardcoverSupported: true,
-    isLargeTrim: false,
+    paperbackLimits: STANDARD_PAPERBACK_LIMITS,
+    hardcoverLimits: SUPPORTED_HARDCOVER_LIMITS,
   },
   {
     value: '6.14x9.21',
-    label: '6.14" × 9.21" (Royal / Hardcover)',
+    label: '6.14" × 9.21" (Royal)',
     widthIn: 6.14,
     heightIn: 9.21,
+    isLargeTrim: true,
     paperbackSupported: true,
     hardcoverSupported: true,
-    isLargeTrim: true,
+    paperbackLimits: STANDARD_PAPERBACK_LIMITS,
+    hardcoverLimits: SUPPORTED_HARDCOVER_LIMITS,
   },
   {
     value: '7x10',
     label: '7" × 10" (Educational Workbook)',
     widthIn: 7,
     heightIn: 10,
+    isLargeTrim: true,
     paperbackSupported: true,
     hardcoverSupported: true,
-    isLargeTrim: true,
+    paperbackLimits: STANDARD_PAPERBACK_LIMITS,
+    hardcoverLimits: SUPPORTED_HARDCOVER_LIMITS,
   },
   {
     value: '7.5x9.25',
     label: '7.5" × 9.25" (Composition Workbook)',
     widthIn: 7.5,
     heightIn: 9.25,
+    isLargeTrim: true,
     paperbackSupported: true,
     hardcoverSupported: false,
-    isLargeTrim: true,
+    paperbackLimits: STANDARD_PAPERBACK_LIMITS,
+    hardcoverLimits: UNSUPPORTED_HARDCOVER_LIMITS,
   },
   {
     value: '8x10',
     label: '8" × 10" (Activity & Storybooks)',
     widthIn: 8,
     heightIn: 10,
+    isLargeTrim: true,
     paperbackSupported: true,
     hardcoverSupported: false,
-    isLargeTrim: true,
+    paperbackLimits: STANDARD_PAPERBACK_LIMITS,
+    hardcoverLimits: UNSUPPORTED_HARDCOVER_LIMITS,
   },
   {
     value: '8.25x11',
     label: '8.25" × 11" (Hardcover Only)',
     widthIn: 8.25,
     heightIn: 11,
+    isLargeTrim: true,
     paperbackSupported: false,
     hardcoverSupported: true,
-    isLargeTrim: true,
+    paperbackLimits: UNSUPPORTED_PAPERBACK_LIMITS,
+    hardcoverLimits: SUPPORTED_HARDCOVER_LIMITS,
   },
   {
     value: '8.5x8.5',
     label: '8.5" × 8.5" (Square Picture Books)',
     widthIn: 8.5,
     heightIn: 8.5,
+    isLargeTrim: true,
     paperbackSupported: true,
     hardcoverSupported: false,
-    isLargeTrim: true,
+    paperbackLimits: WIDE_LETTER_PAPERBACK_LIMITS,
+    hardcoverLimits: UNSUPPORTED_HARDCOVER_LIMITS,
   },
   {
     value: '8.5x11',
     label: '8.5" × 11" (Workbooks & Coloring)',
     widthIn: 8.5,
     heightIn: 11,
+    isLargeTrim: true,
     paperbackSupported: true,
     hardcoverSupported: false,
-    isLargeTrim: true,
+    paperbackLimits: WIDE_LETTER_PAPERBACK_LIMITS,
+    hardcoverLimits: UNSUPPORTED_HARDCOVER_LIMITS,
   },
 ];
 
@@ -123,11 +213,9 @@ export const KDP_CONSTANTS = {
   paperbackBleedIn: 0.125,
   paperbackSpineTextMinPages: 79,
   hardcoverSpineTextMinPages: 80,
-  hardcoverMinPages: 75,
-  hardcoverMaxPages: 550,
-  hardcoverSpineAllowanceIn: 0.189, // ~4.8 mm case laminate board allowance
-  hardcoverWrapIn: 0.591, // ~15 mm wrap on all 4 outer edges
-  hardcoverHingeIn: 0.394, // ~10 mm hinge channel on each side of spine
+  hardcoverSpineAllowanceIn: 0.189, // ~4.8 mm case laminate board allowance (estimate)
+  hardcoverWrapIn: 0.591, // ~15 mm wrap on all 4 outer edges (estimate)
+  hardcoverHingeIn: 0.394, // ~10 mm hinge channel each side of spine (estimate)
   outsideMarginNoBleedIn: 0.25,
   outsideMarginWithBleedIn: 0.375,
   minDpi: 300,
@@ -136,10 +224,13 @@ export const KDP_CONSTANTS = {
   inchesToMm: 25.4,
 } as const;
 
+export type CheckKind = 'missing_selection' | 'unsupported_combination' | 'range_limit' | 'consistency' | 'advisory';
+
 export interface SpecCheckItem {
   id: string;
   label: string;
   severity: 'pass' | 'warning' | 'error';
+  kind: CheckKind;
   message: string;
 }
 
@@ -153,15 +244,14 @@ export interface KdpSpecInput {
   bleed_config: KdpBleedConfig;
 }
 
-export interface KdpPageCountBounds {
-  min: number;
-  max: number;
-}
-
 export interface KdpComputedGeometry {
+  rulesetVersion: string;
+  verifiedDate: string;
+  sourceUrls: readonly string[];
+  selectedSpecs: KdpSpecInput;
   isPrint: boolean;
   trim: KdpTrimDefinition | null;
-  pageBounds: KdpPageCountBounds | null;
+  pageBounds: KdpPageRange | null;
   insideMarginIn: number;
   outsideMarginIn: number;
   topBottomMarginIn: number;
@@ -181,6 +271,8 @@ export interface KdpComputedGeometry {
   isHardcoverEstimate: boolean;
   minRecommendedDpi: number;
   checks: SpecCheckItem[];
+  errors: SpecCheckItem[];
+  warnings: SpecCheckItem[];
   errorCount: number;
   warningCount: number;
   passedCount: number;
@@ -189,6 +281,17 @@ export interface KdpComputedGeometry {
 
 export function findTrimDefinition(trimSize: string): KdpTrimDefinition | null {
   return KDP_TRIM_CATALOG.find((t) => t.value === trimSize) ?? null;
+}
+
+function resolveComboKey(
+  interiorType: KdpInteriorType,
+  paperType: KdpPaperType,
+): keyof KdpTrimDefinition['paperbackLimits'] | null {
+  if (interiorType === 'black_and_white') {
+    return paperType === 'cream' ? 'black_and_white_cream' : 'black_and_white_white';
+  }
+  if (paperType !== 'white') return null; // Color requires white paper
+  return interiorType === 'standard_color' ? 'standard_color_white' : 'premium_color_white';
 }
 
 export function getSpineMultiplierIn(
@@ -202,9 +305,6 @@ export function getSpineMultiplierIn(
     : KDP_SPINE_MULTIPLIER_IN.black_and_white_white;
 }
 
-/**
- * Returns KDP minimum inside (gutter) margin in inches based on total page count.
- */
 export function getGutterMarginIn(pageCount: number): number {
   if (pageCount <= 150) return 0.375;
   if (pageCount <= 300) return 0.5;
@@ -213,38 +313,16 @@ export function getGutterMarginIn(pageCount: number): number {
   return 0.875;
 }
 
-/**
- * Computes official KDP page count bounds for the selected format, trim size, ink, and paper.
- */
-export function getPageCountBounds(
+export function getExactPageCountBounds(
   format: KdpBookFormat,
   trim: KdpTrimDefinition | null,
   interiorType: KdpInteriorType,
   paperType: KdpPaperType,
-): KdpPageCountBounds | null {
-  if (format === 'ebook') return null;
-
-  if (format === 'hardcover') {
-    return {
-      min: KDP_CONSTANTS.hardcoverMinPages,
-      max: KDP_CONSTANTS.hardcoverMaxPages,
-    };
-  }
-
-  // Paperback bounds depend on ink/paper + whether trim is regular vs large
-  const isLarge = trim?.isLargeTrim ?? true;
-
-  if (interiorType === 'standard_color') {
-    return { min: 72, max: 600 };
-  }
-  if (interiorType === 'premium_color') {
-    return { min: 24, max: isLarge ? 590 : 828 };
-  }
-  // Black & white
-  if (paperType === 'cream') {
-    return { min: 24, max: isLarge ? 550 : 776 };
-  }
-  return { min: 24, max: isLarge ? 590 : 828 };
+): KdpPageRange | null {
+  if (format === 'ebook' || !trim) return null;
+  const combo = resolveComboKey(interiorType, paperType);
+  if (!combo) return null;
+  return format === 'hardcover' ? trim.hardcoverLimits[combo] : trim.paperbackLimits[combo];
 }
 
 function roundTo(n: number, digits = 3): number {
@@ -254,18 +332,27 @@ function roundTo(n: number, digits = 3): number {
 
 export function evaluateKdpSpecs(input: KdpSpecInput): KdpComputedGeometry {
   const checks: SpecCheckItem[] = [];
-  const trim = findTrimDefinition(input.trim_size);
+  const trim = input.trim_size ? findTrimDefinition(input.trim_size) : null;
   const pages = Math.max(0, Math.floor(Number(input.target_page_count) || 0));
   const isPrint = input.book_format !== 'ebook';
+
+  const baseMeta = {
+    rulesetVersion: KDP_RULESET_METADATA.version,
+    verifiedDate: KDP_RULESET_METADATA.verifiedDate,
+    sourceUrls: KDP_RULESET_METADATA.sourceUrls,
+    selectedSpecs: { ...input },
+  };
 
   if (!isPrint) {
     checks.push({
       id: 'format_ebook',
       label: 'Digital format',
       severity: 'pass',
+      kind: 'advisory',
       message: 'eBooks do not use fixed print trim sizes, bleed, or spine dimensions.',
     });
     return {
+      ...baseMeta,
       isPrint: false,
       trim,
       pageBounds: null,
@@ -288,6 +375,8 @@ export function evaluateKdpSpecs(input: KdpSpecInput): KdpComputedGeometry {
       isHardcoverEstimate: false,
       minRecommendedDpi: KDP_CONSTANTS.minDpi,
       checks,
+      errors: [],
+      warnings: [],
       errorCount: 0,
       warningCount: 0,
       passedCount: 1,
@@ -295,38 +384,62 @@ export function evaluateKdpSpecs(input: KdpSpecInput): KdpComputedGeometry {
     };
   }
 
-  // 1. Trim size eligibility
-  if (!trim) {
+  // 1. Missing vs unknown vs unsupported trim size
+  if (!input.trim_size || !input.trim_size.trim()) {
+    checks.push({
+      id: 'trim_missing',
+      label: 'Trim size selection',
+      severity: 'error',
+      kind: 'missing_selection',
+      message: 'No trim size selected. Choose a supported KDP trim size.',
+    });
+  } else if (!trim) {
     checks.push({
       id: 'trim_unknown',
       label: 'Trim size',
       severity: 'error',
-      message: `Trim size "${input.trim_size}" is not in the supported KDP catalog.`,
+      kind: 'unsupported_combination',
+      message: `Trim size "${input.trim_size}" is not in the supported KDP catalog (${KDP_RULESET_METADATA.version}).`,
     });
   } else if (input.book_format === 'paperback' && !trim.paperbackSupported) {
     checks.push({
       id: 'trim_format',
       label: 'Trim size eligibility',
       severity: 'error',
-      message: `${trim.label} is not available for paperback. Choose another trim size or switch format to hardcover.`,
+      kind: 'unsupported_combination',
+      message: `${trim.label} is not supported for paperback. Choose another trim size or switch format to hardcover.`,
     });
   } else if (input.book_format === 'hardcover' && !trim.hardcoverSupported) {
     checks.push({
       id: 'trim_format',
       label: 'Trim size eligibility',
       severity: 'error',
-      message: `${trim.label} is not available for KDP hardcover. Supported hardcover trims: 5.5"×8.5", 6"×9", 6.14"×9.21", 7"×10", and 8.25"×11".`,
+      kind: 'unsupported_combination',
+      message: `${trim.label} is not supported for KDP hardcover. Supported hardcover trims: 5.5"×8.5", 6"×9", 6.14"×9.21", 7"×10", and 8.25"×11".`,
     });
   } else {
     checks.push({
       id: 'trim_format',
       label: 'Trim size eligibility',
       severity: 'pass',
+      kind: 'advisory',
       message: `${trim.label} is supported for ${input.book_format} (${trim.isLargeTrim ? 'large trim' : 'regular trim'}).`,
     });
   }
 
-  // 2. Paper & ink compatibility
+  // 2. Hardcover Standard Color rejection (unsupported on KDP!)
+  if (input.book_format === 'hardcover' && input.interior_type === 'standard_color') {
+    checks.push({
+      id: 'hardcover_standard_color_unsupported',
+      label: 'Hardcover ink compatibility',
+      severity: 'error',
+      kind: 'unsupported_combination',
+      message:
+        'Standard Color ink is NOT supported for Amazon KDP hardcover books. Choose Black & White or Premium Color on white paper.',
+    });
+  }
+
+  // 3. Paper & ink compatibility
   const colorRequiresWhite =
     (input.interior_type === 'standard_color' || input.interior_type === 'premium_color') &&
     input.paper_type !== 'white';
@@ -336,21 +449,23 @@ export function evaluateKdpSpecs(input: KdpSpecInput): KdpComputedGeometry {
       id: 'paper_ink_compat',
       label: 'Paper & ink compatibility',
       severity: 'error',
+      kind: 'unsupported_combination',
       message: 'Color interiors (Standard Color and Premium Color) require white paper on KDP.',
     });
-  } else {
+  } else if (!(input.book_format === 'hardcover' && input.interior_type === 'standard_color')) {
     checks.push({
       id: 'paper_ink_compat',
       label: 'Paper & ink compatibility',
       severity: 'pass',
+      kind: 'advisory',
       message:
         input.interior_type === 'black_and_white'
           ? `Black & white interior on ${input.paper_type} paper is compatible.`
-          : `${input.interior_type === 'standard_color' ? 'Standard' : 'Premium'} color on white paper is compatible.`,
+          : `${input.interior_type === 'standard_color' ? 'Standard' : 'Premium'} color on white paper is compatible for ${input.book_format}.`,
     });
   }
 
-  // 3. Ink field sync sanity check
+  // 4. Ink field consistency warning
   const expectedInk: KdpInkType =
     input.interior_type === 'black_and_white' ? 'black' : 'color';
   if (input.ink_type !== expectedInk) {
@@ -358,31 +473,42 @@ export function evaluateKdpSpecs(input: KdpSpecInput): KdpComputedGeometry {
       id: 'ink_sync',
       label: 'Ink setting consistency',
       severity: 'warning',
+      kind: 'consistency',
       message: `Ink type ("${input.ink_type}") differs from interior type ("${input.interior_type}"). Saving will normalize ink to "${expectedInk}".`,
     });
   }
 
-  // 4. Page count eligibility
-  const pageBounds = getPageCountBounds(
+  // 5. Exact per-trim page count eligibility
+  const pageBounds = getExactPageCountBounds(
     input.book_format,
     trim,
     input.interior_type,
     input.paper_type,
   );
-  if (pageBounds) {
+  if (pages <= 0) {
+    checks.push({
+      id: 'page_count_missing',
+      label: 'Page count selection',
+      severity: 'error',
+      kind: 'missing_selection',
+      message: 'Enter a positive target page count.',
+    });
+  } else if (pageBounds) {
     if (pages < pageBounds.min || pages > pageBounds.max) {
       checks.push({
         id: 'page_count_bounds',
         label: 'Page count limits',
         severity: 'error',
-        message: `Page count (${pages}) must be between ${pageBounds.min} and ${pageBounds.max} pages for this format, trim, ink, and paper combination.`,
+        kind: 'range_limit',
+        message: `Page count (${pages}) must be between ${pageBounds.min} and ${pageBounds.max} pages for ${trim?.value ?? input.trim_size} ${input.book_format} (${input.interior_type}, ${input.paper_type} paper).`,
       });
     } else {
       checks.push({
         id: 'page_count_bounds',
         label: 'Page count limits',
         severity: 'pass',
-        message: `${pages} pages falls within the ${pageBounds.min}–${pageBounds.max} page range.`,
+        kind: 'advisory',
+        message: `${pages} pages falls within the exact ${pageBounds.min}–${pageBounds.max} page range for ${trim?.value ?? input.trim_size}.`,
       });
     }
   }
@@ -392,12 +518,13 @@ export function evaluateKdpSpecs(input: KdpSpecInput): KdpComputedGeometry {
       id: 'even_pages',
       label: 'Even page count',
       severity: 'warning',
+      kind: 'advisory',
       message:
         'Odd page counts are rounded up to an even number during KDP print manufacturing (an extra blank page is appended).',
     });
   }
 
-  // 5. Spine text minimum check
+  // 6. Spine text minimum check
   const spineTextMinPages =
     input.book_format === 'hardcover'
       ? KDP_CONSTANTS.hardcoverSpineTextMinPages
@@ -407,27 +534,30 @@ export function evaluateKdpSpecs(input: KdpSpecInput): KdpComputedGeometry {
     id: 'spine_text',
     label: 'Spine text eligibility',
     severity: spineTextAllowed ? 'pass' : 'warning',
+    kind: 'advisory',
     message: spineTextAllowed
       ? `At ${pages} pages, spine text is permitted (minimum ${spineTextMinPages} pages).`
       : `Spine text is not permitted below ${spineTextMinPages} pages for ${input.book_format}. Keep the spine blank.`,
   });
 
-  // 6. Hardcover wrap disclaimer
+  // 7. Hardcover cover template disclaimer
   if (input.book_format === 'hardcover') {
     checks.push({
       id: 'hardcover_verify',
-      label: 'Hardcover cover template check',
+      label: 'Hardcover cover template required',
       severity: 'warning',
+      kind: 'advisory',
       message:
-        'Hardcover wraparound dimensions include case board (+0.189") and wrap/hinge estimates. Verify against the official KDP Print Cover Calculator template before final upload.',
+        'Hardcover wraparound dimensions are estimates (+0.189" board allowance, 0.591" wrap, 0.394" hinges). Always verify final artwork against https://kdp.amazon.com/cover-templates before upload.',
     });
   }
 
-  // 7. Bleed notice
+  // 8. Bleed & margin guidance
   checks.push({
     id: 'bleed_info',
     label: 'Interior bleed & margins',
     severity: 'pass',
+    kind: 'advisory',
     message:
       input.bleed_config === 'bleed'
         ? 'Bleed enabled: interior PDF adds +0.125" width and +0.25" height. Outside, top, and bottom margins must be at least 0.375".'
@@ -478,11 +608,12 @@ export function evaluateKdpSpecs(input: KdpSpecInput): KdpComputedGeometry {
   );
   const coverFullHeightIn = roundTo(coverEdgeAllowanceIn * 2 + heightIn, 3);
 
-  const errorCount = checks.filter((c) => c.severity === 'error').length;
-  const warningCount = checks.filter((c) => c.severity === 'warning').length;
+  const errors = checks.filter((c) => c.severity === 'error');
+  const warnings = checks.filter((c) => c.severity === 'warning');
   const passedCount = checks.filter((c) => c.severity === 'pass').length;
 
   return {
+    ...baseMeta,
     isPrint: true,
     trim,
     pageBounds,
@@ -505,9 +636,11 @@ export function evaluateKdpSpecs(input: KdpSpecInput): KdpComputedGeometry {
     isHardcoverEstimate: isHardcover,
     minRecommendedDpi: KDP_CONSTANTS.minDpi,
     checks,
-    errorCount,
-    warningCount,
+    errors,
+    warnings,
+    errorCount: errors.length,
+    warningCount: warnings.length,
     passedCount,
-    isEligible: errorCount === 0,
+    isEligible: errors.length === 0,
   };
 }

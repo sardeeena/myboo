@@ -13,6 +13,7 @@ import {
   Camera,
 } from 'lucide-react';
 import { evaluateKdpSpecs, KDP_TRIM_CATALOG } from '../../shared/kdpSpecs.ts';
+import { parseVersionSnapshot } from '../../shared/snapshotSchema.ts';
 import { ConfirmDialog } from '../components/ConfirmDialog.tsx';
 import { CoverDimensionPreview } from '../components/CoverDimensionPreview.tsx';
 import { useStudio } from '../context/StudioContext.tsx';
@@ -109,9 +110,7 @@ function formEqualsBook(form: EditableFormState, book: BookRecord): boolean {
 export function BookWorkspaceView() {
   const {
     activeBook,
-    supabaseClient,
-    user,
-    backendMode,
+    accessToken,
     setActiveNav,
     editBook,
     duplicateBook,
@@ -139,9 +138,6 @@ export function BookWorkspaceView() {
   // Activity History state
   const [activities, setActivities] = useState<ProjectActivityRecord[]>([]);
   const [activitiesLoading, setActivitiesLoading] = useState(false);
-
-  const activeClient = backendMode === 'supabase_authenticated' ? supabaseClient : null;
-  const activeUserId = backendMode === 'supabase_authenticated' ? user?.id ?? null : null;
 
   // Hydrate form when activeBook ID changes
   useEffect(() => {
@@ -181,7 +177,7 @@ export function BookWorkspaceView() {
     if (!activeBook) return;
     setVersionsLoading(true);
     try {
-      const list = await listBookVersions(activeClient, activeUserId, activeBook.id);
+      const list = await listBookVersions(accessToken, activeBook.id);
       setVersions(list);
       setSelectedVersionId((curr) =>
         curr && list.some((v) => v.id === curr) ? curr : (list[0]?.id ?? null),
@@ -191,20 +187,20 @@ export function BookWorkspaceView() {
     } finally {
       setVersionsLoading(false);
     }
-  }, [activeBook, activeClient, activeUserId, showNotice]);
+  }, [activeBook, accessToken, showNotice]);
 
   const loadActivities = useCallback(async () => {
     if (!activeBook) return;
     setActivitiesLoading(true);
     try {
-      const list = await listBookActivities(activeClient, activeUserId, activeBook.id);
+      const list = await listBookActivities(accessToken, activeBook.id);
       setActivities(list);
     } catch (err) {
       showNotice('error', err instanceof Error ? err.message : 'Unable to load activity history.');
     } finally {
       setActivitiesLoading(false);
     }
-  }, [activeBook, activeClient, activeUserId, showNotice]);
+  }, [activeBook, accessToken, showNotice]);
 
   useEffect(() => {
     if (!activeBook) return;
@@ -303,8 +299,7 @@ export function BookWorkspaceView() {
     setCreatingSnapshot(true);
     try {
       const created = await createBookVersion(
-        activeClient,
-        activeUserId,
+        accessToken,
         activeBook,
         snapshotLabel.trim(),
         snapshotSummary.trim(),
@@ -326,7 +321,7 @@ export function BookWorkspaceView() {
     const target = versionToRestore;
     setVersionToRestore(null);
     try {
-      const result = await restoreBookVersion(activeClient, activeUserId, activeBook, target);
+      const result = await restoreBookVersion(accessToken, activeBook, target);
       applyRestoredBook(result.book);
       setForm(bookToFormState(result.book));
       setLastSavedAt(result.book.updated_at);
@@ -342,9 +337,24 @@ export function BookWorkspaceView() {
 
   const selectedVersion = versions.find((v) => v.id === selectedVersionId) ?? null;
 
+  const parsedSelectedSnapshot = useMemo(() => {
+    if (!selectedVersion) return null;
+    try {
+      return {
+        parsed: parseVersionSnapshot(selectedVersion.snapshot),
+        error: null as string | null,
+      };
+    } catch (err) {
+      return {
+        parsed: null,
+        error: err instanceof Error ? err.message : 'Snapshot payload could not be parsed.',
+      };
+    }
+  }, [selectedVersion]);
+
   const diffRows = useMemo(() => {
-    if (!selectedVersion) return [];
-    const s = selectedVersion.snapshot;
+    if (!parsedSelectedSnapshot?.parsed) return [];
+    const s = parsedSelectedSnapshot.parsed.bookFields as Partial<BookRecord>;
     const fields: { key: keyof BookRecord; label: string }[] = [
       { key: 'title', label: 'Title' },
       { key: 'subtitle', label: 'Subtitle' },
@@ -371,7 +381,7 @@ export function BookWorkspaceView() {
         changed: snapVal !== liveVal,
       };
     });
-  }, [selectedVersion, activeBook]);
+  }, [parsedSelectedSnapshot, activeBook]);
 
   const tabs: { id: WorkspaceTab; label: string }[] = [
     { id: 'overview', label: 'Overview' },
@@ -972,7 +982,14 @@ export function BookWorkspaceView() {
                       <XCircle className="w-4 h-4 text-status-err shrink-0 mt-0.5" aria-hidden="true" />
                     )}
                     <div className="min-w-0">
-                      <p className="text-sm font-medium text-ink">{chk.label}</p>
+                      <p className="text-sm font-medium text-ink">
+                        {chk.label}
+                        {chk.kind && chk.severity !== 'pass' && (
+                          <span className="ml-2 text-[11px] font-mono font-normal text-ink-muted">
+                            {chk.kind.replace(/_/g, ' ')}
+                          </span>
+                        )}
+                      </p>
                       <p className="text-xs text-ink-secondary leading-relaxed mt-0.5">
                         {chk.message}
                       </p>
@@ -980,10 +997,29 @@ export function BookWorkspaceView() {
                   </li>
                 ))}
               </ul>
-              <p className="text-xs text-ink-muted leading-relaxed">
-                Specs are derived from official Amazon KDP documentation. Passing these checks does
-                not guarantee Amazon approval.
-              </p>
+              <div className="pt-3 border-t border-border-hairline space-y-2 text-xs text-ink-muted leading-relaxed">
+                <p>
+                  Ruleset <span className="font-mono text-ink">{kdpGeometry.rulesetVersion}</span>
+                  {' · '}Verified <span className="font-mono text-ink">{kdpGeometry.verifiedDate}</span>
+                </p>
+                <p className="flex flex-wrap gap-x-3 gap-y-1">
+                  {kdpGeometry.sourceUrls.map((url, idx) => (
+                    <a
+                      key={url}
+                      href={url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-amber-accent hover:text-amber-accent-hover underline underline-offset-2"
+                    >
+                      KDP Reference {idx + 1}
+                    </a>
+                  ))}
+                </p>
+                <p>
+                  Specs are derived from official Amazon KDP documentation. Passing these checks does
+                  not guarantee Amazon approval.
+                </p>
+              </div>
             </section>
           </div>
 
@@ -1102,29 +1138,41 @@ export function BookWorkspaceView() {
               <>
                 <p className="text-xs text-ink-secondary">
                   Comparing <span className="font-mono font-medium">v{selectedVersion.version_number}</span>{' '}
+                  {parsedSelectedSnapshot?.parsed && (
+                    <span className="font-mono text-ink-muted">
+                      (schema v{parsedSelectedSnapshot.parsed.schemaVersion})
+                    </span>
+                  )}{' '}
                   against current saved state.
                 </p>
-                <div className="divide-y divide-border-hairline border-t border-border-hairline text-xs max-h-[380px] overflow-y-auto">
-                  {diffRows.map((row) => (
-                    <div key={row.label} className="py-2 flex items-start justify-between gap-3">
-                      <span className="text-ink-muted shrink-0">{row.label}</span>
-                      <div className="text-right min-w-0">
-                        <p className={`break-words ${row.changed ? 'font-semibold text-amber-accent' : 'text-ink-secondary'}`}>
-                          {row.snapVal}
-                        </p>
-                        {row.changed && (
-                          <p className="text-[11px] text-ink-muted break-words">
-                            now: {row.liveVal}
+                {parsedSelectedSnapshot?.error ? (
+                  <p className="text-xs text-status-err bg-status-err-bg border border-status-err/20 rounded p-3">
+                    {parsedSelectedSnapshot.error}
+                  </p>
+                ) : (
+                  <div className="divide-y divide-border-hairline border-t border-border-hairline text-xs max-h-[380px] overflow-y-auto">
+                    {diffRows.map((row) => (
+                      <div key={row.label} className="py-2 flex items-start justify-between gap-3">
+                        <span className="text-ink-muted shrink-0">{row.label}</span>
+                        <div className="text-right min-w-0">
+                          <p className={`break-words ${row.changed ? 'font-semibold text-amber-accent' : 'text-ink-secondary'}`}>
+                            {row.snapVal}
                           </p>
-                        )}
+                          {row.changed && (
+                            <p className="text-[11px] text-ink-muted break-words">
+                              now: {row.liveVal}
+                            </p>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  ))}
-                </div>
+                    ))}
+                  </div>
+                )}
                 <button
                   type="button"
+                  disabled={Boolean(parsedSelectedSnapshot?.error)}
                   onClick={() => setVersionToRestore(selectedVersion)}
-                  className="w-full px-4 py-2 text-xs font-medium bg-ink text-paper rounded hover:opacity-90 transition-opacity cursor-pointer"
+                  className="w-full px-4 py-2 text-xs font-medium bg-ink text-paper rounded hover:opacity-90 disabled:opacity-50 transition-opacity cursor-pointer"
                 >
                   Restore snapshot v{selectedVersion.version_number}
                 </button>

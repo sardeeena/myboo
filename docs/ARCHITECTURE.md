@@ -8,61 +8,29 @@ Workflow stages: **Research → Plan → Write → Illustrate → Design → Val
 
 ## Core Stack
 
-- **Frontend**: React 19, TypeScript, Vite, Tailwind CSS v4.
-- **Backend**: Node.js + Express (`server.ts`), serving API routes under `/api/*` and Vite middleware in development (or compiled static assets in production).
+- **Frontend**: React 19, TypeScript, Vite 8, Tailwind CSS v4.
+- **Backend**: Node.js 22+ & Express (`server.ts` / `server/app.ts`), serving API routes under `/api/*` and Vite middleware in development (or compiled static assets in production).
 - **Cloud Database, Auth & Storage**: Supabase (PostgreSQL with RLS, Supabase Auth, private Supabase Storage buckets `book-assets` and `book-exports`). Zero Firebase dependencies.
-- **Validation & Safety**: `zod` schemas on server routes and forms, `express-rate-limit` on API routes, owner-scoped RLS on every user table, no secrets in client bundles.
-- **AI Provider Abstraction**: Server-side provider status and adapters (`server/providers.ts`) so text (Gemini) and image generation providers can be swapped without changing UI modules.
+- **Validation & Safety**: Shared `zod` schemas (`shared/bookSchemas.ts`, `shared/snapshotSchema.ts`), `express-rate-limit` on Express write routes, owner-scoped RLS + composite FKs on every user table, Bearer JWT verification on all authenticated cloud writes.
+- **KDP Specification Engine**: Versioned ruleset in `shared/kdpSpecs.ts` recording ruleset version, verification date, official KDP reference URLs, exact per-trim/per-format/per-ink-paper limits, gutter margins, bleed, and cover/spine geometry.
 
-## Directory Structure
+## Key Modules
 
-```
-/server.ts                         Express entry point, security headers, API routes, Vite integration
-/server/
-  config.ts                        Typed env loading & status projection (never leaks secrets)
-  supabase.ts                      Server-side Supabase clients (anon & optional service-role)
-  authMiddleware.ts                Bearer JWT verification via Supabase Auth
-  providers.ts                     AI text & image provider abstraction (Phase 4/5 ready)
-  validation.ts                    Shared Zod schemas for server routes
-/supabase/
-  migrations/0001_initial_schema.sql  14 normalized tables, enums, triggers, RLS, storage buckets
-  seed.sql                         Optional commented reference seed
-/src/
-  types/studio.ts                  Domain types, KDP trim sizes, statuses, nav module metadata
-  lib/
-    supabaseClient.ts              Isolated browser Supabase client (anon key only)
-    apiClient.ts                   Typed fetch helper attaching Bearer token when signed in
-    bookRepository.ts              Repository layer switching transparently between Supabase & local dev store
-    sampleData.ts                  Optional sample starter project definition
-    formatters.ts                  Date, label, progress, and KDP dimension helpers
-  context/
-    StudioContext.tsx              Auth session, backend mode, books CRUD, activity log, settings
-  components/
-    ErrorBoundary.tsx              React error boundary
-    Sidebar.tsx                    Primary 13-module studio navigation
-    TopBar.tsx                     Contextual breadcrumb header & mode indicator
-    BookFormModal.tsx              Guided create/edit book modal with KDP specifications
-    ConfirmDialog.tsx              Accessible confirmation modal (no browser alert/confirm)
-    SetupBanner.tsx                Honest local-dev vs Supabase connection banner
-  modules/
-    DashboardView.tsx              Overview KPIs, recent books, activity, quick actions
-    MyBooksView.tsx                Searchable, filterable book library with CRUD actions
-    SettingsView.tsx               Supabase status/auth, AI provider status, defaults, local data tools
-    PhaseWorkspaceView.tsx         Structured roadmap shell for Phases 2–9 modules
-/docs/
-  ARCHITECTURE.md
-  SUPABASE_SETUP.md
-```
+- **Phase 1 — Foundation**: Dashboard, My Books CRUD, Settings, Supabase client/server integration, local development fallback mode.
+- **Phase 2 — Book Management**: Book Workspace (Overview, Specifications with live cover/spine preview, Version History with v2 full snapshots & auto-recovery restore, Activity log), unsaved-change guards.
+- **Phase 3 — Research Lab & Book Planner**:
+  - `src/modules/ResearchLabView.tsx`: 8 categories, explicit provenance (`sourced_fact`, `user_provided`, `ai_estimate`, `ai_suggestion`), collections, structured competitor comparison table, citation URL validation, honest AI assist trigger, Markdown/JSON export.
+  - `src/modules/BookPlannerView.tsx`: Concept, Learning Objectives, Sections with page allocations, Activity Mix & KDP consistency summary, Page-by-Page Outline (CRUD, reorder, duplicate, bulk edit, auto-renumbering), and server-enforced **AI Writer Approval Gate** (`GET /api/books/:id/plan/approval-check`).
+
+## Migrations
+
+1. `supabase/migrations/0001_initial_schema.sql` — initial normalized schema, triggers, RLS, storage buckets.
+2. `supabase/migrations/0002_hardening_and_phase2.sql` — cross-user FKs, archive status preservation, atomic RPCs, activities.
+3. `supabase/migrations/0003_integrity_storage_and_phase3.sql` — cross-book composite FKs, `owns_book_storage_path`, atomic `update_book_with_project`, immutable v2 `project_versions`, `research_collections`, extended `research_records`, `book_plans`, `book_plan_approvals`, and `transition_book_plan_approval`.
 
 ## Security Model
 
-1. **Secrets**: `SUPABASE_SERVICE_ROLE_KEY`, `GEMINI_API_KEY`, and `AI_IMAGE_API_KEY` stay strictly on the server via `process.env`. Only `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` are safe for browser usage.
-2. **Row Level Security**: Every exposed table in `0001_initial_schema.sql` enforces `auth.uid()` ownership policies. Private storage buckets restrict reads/writes to `{auth.uid()}/...` prefixes.
-3. **Server Verification**: Protected server routes verify the caller's Supabase Bearer token via `supabase.auth.getUser(token)` before performing operations.
-4. **Honest Local Development Mode**: When Supabase credentials are absent, the studio clearly labels itself as running in **Local Development Mode** and persists records only in browser `localStorage` so users never mistake local testing for cloud sync.
-
-## Deployment (Google Cloud Run)
-
-1. Run `npm run build` (builds client bundle into `dist/` and server bundle into `server.js`).
-2. Start command: `npm run start` (`node server.js`), listening on `PORT` (default `3000`).
-3. Configure environment variables listed in `.env.example` as runtime secrets in Cloud Run.
+1. **Secrets**: `SUPABASE_SERVICE_ROLE_KEY`, `GEMINI_API_KEY`, and `AI_IMAGE_API_KEY` stay strictly server-side via `process.env`. Only `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` are exposed to the browser.
+2. **Express-Routed Cloud Writes**: Authenticated cloud mutations route through `/api/*` with Bearer JWT verification, shared Zod validation, origin-scoped CORS, and rate limiting before invoking `SECURITY INVOKER` Postgres RPCs.
+3. **Database & Storage Isolation**: All 18 public tables enforce owner-scoped RLS and composite FKs. Private Storage buckets (`book-assets`, `book-exports`) validate both `{auth.uid()}` and `{book_id}` ownership via `public.owns_book_storage_path(name)`.
+4. **Honest Local Development Mode**: When Supabase credentials are absent, data stays in browser `localStorage` with clear labeling so users never mistake local testing for cloud sync.

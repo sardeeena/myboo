@@ -63,6 +63,7 @@ interface StudioContextValue {
   supabaseClient: SupabaseClient | null;
   user: User | null;
   session: Session | null;
+  accessToken: string | null;
   books: BookRecord[];
   booksLoading: boolean;
   booksError: string | null;
@@ -331,8 +332,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     showNotice('info', 'Signed out.');
   }, [supabaseClient, showNotice]);
 
-  const activeClient = backendMode === 'supabase_authenticated' ? supabaseClient : null;
-  const activeUserId = backendMode === 'supabase_authenticated' ? user?.id ?? null : null;
+  const accessToken =
+    backendMode === 'supabase_authenticated' ? (session?.access_token ?? null) : null;
 
   const ensureCanMutate = useCallback((): boolean => {
     if (backendMode === 'supabase_signed_out') {
@@ -347,7 +348,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     async (draft: BookDraftInput): Promise<BookRecord | null> => {
       if (!ensureCanMutate()) return null;
       try {
-        const created = await repoCreateBook(activeClient, activeUserId, draft);
+        const created = await repoCreateBook(accessToken, draft);
         setBooks((prev) => [created, ...prev]);
         setActiveBookId(created.id);
         recordActivity(
@@ -358,7 +359,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         );
         showNotice(
           'success',
-          activeClient
+          accessToken
             ? `Saved "${created.title}" to Supabase.`
             : `Saved "${created.title}" in local development mode.`,
         );
@@ -368,18 +369,17 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         return null;
       }
     },
-    [ensureCanMutate, activeClient, activeUserId, recordActivity, showNotice],
+    [ensureCanMutate, accessToken, recordActivity, showNotice],
   );
 
   const editBook = useCallback(
     async (id: string, patch: Partial<BookDraftInput>): Promise<BookRecord | null> => {
       if (!ensureCanMutate()) return null;
       try {
-        const updated = await repoUpdateBook(activeClient, activeUserId, id, patch);
+        const updated = await repoUpdateBook(accessToken, id, patch);
         setBooks((prev) => prev.map((b) => (b.id === id ? updated : b)));
         void recordBookActivity(
-          activeClient,
-          activeUserId,
+          accessToken,
           updated.id,
           'Book updated',
           `Status: ${updated.status} · ${updated.trim_size} · ${updated.target_page_count} pp`,
@@ -392,7 +392,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         return null;
       }
     },
-    [ensureCanMutate, activeClient, activeUserId, recordActivity, showNotice],
+    [ensureCanMutate, accessToken, recordActivity, showNotice],
   );
 
   const applyRestoredBook = useCallback((restored: BookRecord) => {
@@ -441,8 +441,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       if (!ensureCanMutate()) return;
       try {
         const updated = book.is_archived
-          ? await restoreBookFromArchiveRecord(activeClient, activeUserId, book)
-          : await archiveBookRecord(activeClient, activeUserId, book);
+          ? await restoreBookFromArchiveRecord(accessToken, book)
+          : await archiveBookRecord(accessToken, book);
         setBooks((prev) => prev.map((b) => (b.id === book.id ? updated : b)));
         recordActivity(
           updated.is_archived ? 'Archived book' : 'Restored book',
@@ -462,14 +462,14 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         showNotice('error', err instanceof Error ? err.message : 'Unable to update archive status.');
       }
     },
-    [ensureCanMutate, activeClient, activeUserId, recordActivity, showNotice],
+    [ensureCanMutate, accessToken, recordActivity, showNotice],
   );
 
   const removeBook = useCallback(
     async (book: BookRecord) => {
       if (!ensureCanMutate()) return;
       try {
-        await repoDeleteBook(activeClient, activeUserId, book.id);
+        await repoDeleteBook(accessToken, book.id);
         setBooks((prev) => {
           const next = prev.filter((b) => b.id !== book.id);
           setActiveBookId((curr) => (curr === book.id ? next[0]?.id ?? null : curr));
@@ -484,7 +484,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         showNotice('error', err instanceof Error ? err.message : 'Unable to delete book.');
       }
     },
-    [ensureCanMutate, activeClient, activeUserId, activeNav, activeBookId, recordActivity, showNotice],
+    [ensureCanMutate, accessToken, activeNav, activeBookId, recordActivity, showNotice],
   );
 
   const loadSampleWorkbook = useCallback(async () => {
@@ -586,6 +586,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     supabaseClient,
     user,
     session,
+    accessToken,
     books,
     booksLoading,
     booksError,

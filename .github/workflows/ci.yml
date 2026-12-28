@@ -18,13 +18,14 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: 'npm'
 
-      - name: Install dependencies
-        run: npm install --no-audit --no-fund
+      - name: Clean install dependencies
+        run: npm ci
 
       - name: Verify no Firebase dependencies exist
         run: |
-          if grep -rnIE 'firebase|firestore' package.json src server server.ts shared supabase; then
+          if grep -rnIE 'firebase|firestore' package.json package-lock.json src server server.ts shared supabase tests; then
             echo "Forbidden Firebase reference detected."
             exit 1
           fi

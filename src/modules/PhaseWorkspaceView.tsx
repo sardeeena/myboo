@@ -65,6 +65,29 @@ export function PhaseWorkspaceView({ module }: PhaseWorkspaceViewProps) {
         )}
       </section>
 
+      {module.id === 'writer' && (
+        <section className="bg-amber-soft/70 border border-amber-rule rounded-md p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <h2 className="font-semibold text-sm text-ink">
+              Plan Approval Gate Required Before Writing
+            </h2>
+            <p className="text-xs text-ink-secondary leading-relaxed max-w-xl">
+              Before any Phase 4 AI generation runs, the server checks{' '}
+              <span className="font-mono text-ink">GET /api/books/:id/plan/approval-check</span>{' '}
+              to confirm your latest Book Planner revision has been explicitly approved with at
+              least one outlined page. Structural edits automatically require re-approval.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActiveNav('planner')}
+            className="px-3.5 py-2 text-xs font-medium bg-ink text-paper rounded hover:opacity-90 transition-opacity cursor-pointer whitespace-nowrap self-start sm:self-auto"
+          >
+            Open Book Planner
+          </button>
+        </section>
+      )}
+
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
         <section className="bg-paper border border-border-hairline rounded-md p-6">
           <h2 className="font-semibold text-sm text-ink mb-3">Planned capabilities</h2>

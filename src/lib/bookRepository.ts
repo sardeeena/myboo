@@ -1,5 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { bookCreateSchema, bookUpdateSchema, createVersionSchema } from '../../shared/bookSchemas.ts';
+import { parseVersionSnapshot, SNAPSHOT_SCHEMA_VERSION_CURRENT } from '../../shared/snapshotSchema.ts';
+import { apiRequest } from './apiClient.ts';
 import type {
   ActivityEntry,
   BookDraftInput,
@@ -105,7 +107,6 @@ export function clearLocalWorkspaceData(): void {
   }
 }
 
-/** Pure helper shared with automated tests for archive status preservation. */
 export function computeArchivePatch(book: BookRecord): {
   status: ProjectStatus;
   previous_status: Exclude<ProjectStatus, 'archived'>;
@@ -123,7 +124,6 @@ export function computeArchivePatch(book: BookRecord): {
   };
 }
 
-/** Pure helper shared with automated tests for restoring previous book status. */
 export function computeRestoreFromArchivePatch(book: BookRecord): {
   status: Exclude<ProjectStatus, 'archived'>;
   previous_status: null;
@@ -143,7 +143,10 @@ export function computeRestoreFromArchivePatch(book: BookRecord): {
   };
 }
 
-/** Pure snapshot builder for creating version records deterministically. */
+/**
+ * Pure versioned snapshot builder (v2 envelope: book + project + pages + elements + plan).
+ * Backward compatible with legacy v1 flat snapshots via parseVersionSnapshot().
+ */
 export function buildBookSnapshot(
   book: BookRecord,
   existingVersions: ProjectVersionRecord[],
@@ -155,6 +158,32 @@ export function buildBookSnapshot(
     .filter((v) => v.book_id === book.id)
     .reduce((max, v) => Math.max(max, v.version_number), 0);
   const nextNumber = maxVersion + 1;
+  const capturedAt = new Date().toISOString();
+
+  const bookCopy: Record<string, unknown> = {
+    title: book.title,
+    subtitle: book.subtitle,
+    description: book.description,
+    target_age_group: book.target_age_group,
+    language: book.language,
+    category: book.category,
+    book_format: book.book_format,
+    interior_type: book.interior_type,
+    trim_size: book.trim_size,
+    target_page_count: book.target_page_count,
+    paper_type: book.paper_type,
+    ink_type: book.ink_type,
+    bleed_config: book.bleed_config,
+    target_marketplace: book.target_marketplace,
+    keywords: [...book.keywords],
+    author_name: book.author_name,
+    publisher_name: book.publisher_name,
+    isbn: book.isbn ?? null,
+    status: book.status,
+    previous_status: book.previous_status ?? null,
+    progress_percent: book.progress_percent,
+    is_archived: book.is_archived,
+  };
 
   return {
     id: generateId('ver'),
@@ -164,30 +193,21 @@ export function buildBookSnapshot(
     version_label: label.trim() || `Snapshot v${nextNumber}`,
     summary: summary.trim(),
     snapshot: {
-      title: book.title,
-      subtitle: book.subtitle,
-      description: book.description,
-      target_age_group: book.target_age_group,
-      language: book.language,
-      category: book.category,
-      book_format: book.book_format,
-      interior_type: book.interior_type,
-      trim_size: book.trim_size,
-      target_page_count: book.target_page_count,
-      paper_type: book.paper_type,
-      ink_type: book.ink_type,
-      bleed_config: book.bleed_config,
-      target_marketplace: book.target_marketplace,
-      keywords: [...book.keywords],
-      author_name: book.author_name,
-      publisher_name: book.publisher_name,
-      isbn: book.isbn ?? null,
-      status: book.status,
-      previous_status: book.previous_status ?? null,
-      progress_percent: book.progress_percent,
-      is_archived: book.is_archived,
-    },
-    created_at: new Date().toISOString(),
+      schema_version: SNAPSHOT_SCHEMA_VERSION_CURRENT,
+      captured_at: capturedAt,
+      book: bookCopy,
+      project: {
+        id: book.project_id ?? book.id,
+        name: book.title,
+        description: book.description,
+        status: book.status,
+        is_archived: book.is_archived,
+      },
+      pages: [],
+      page_elements: [],
+      plan: null,
+    } as unknown as Partial<BookRecord>,
+    created_at: capturedAt,
   };
 }
 
@@ -211,7 +231,7 @@ function appendLocalProjectActivity(
 }
 
 // =============================================================================
-// BOOKS CRUD
+// BOOKS CRUD — All cloud WRITES route through Express API (Zod + rate limits)
 // =============================================================================
 
 export async function listBooks(
@@ -235,8 +255,7 @@ export async function listBooks(
 }
 
 export async function createBook(
-  client: SupabaseClient | null,
-  userId: string | null,
+  accessToken: string | null,
   draft: BookDraftInput,
 ): Promise<BookRecord> {
   const parsed = bookCreateSchema.safeParse(draft);
@@ -245,22 +264,17 @@ export async function createBook(
     throw new Error(firstErr || 'Please check book fields and try again.');
   }
 
-  if (client && userId) {
-    // Atomic RPC creates project + book + initial project_activity in one DB transaction
-    const { data, error } = await client.rpc('create_book_with_project', {
-      p_book: parsed.data,
+  if (accessToken) {
+    const res = await apiRequest<{ book: BookRecord }>('/api/books', {
+      method: 'POST',
+      accessToken,
+      body: parsed.data,
     });
-
-    if (error || !data) {
-      throw new Error(error?.message || 'Unable to create book atomically in Supabase.');
-    }
-
-    return data as BookRecord;
+    return res.book;
   }
 
   const created = createLocalBookRecord(parsed.data as BookDraftInput);
-  const next = [created, ...loadLocalBooks()];
-  saveLocalBooks(next);
+  saveLocalBooks([created, ...loadLocalBooks()]);
   appendLocalProjectActivity(
     created.id,
     'Book created',
@@ -271,8 +285,7 @@ export async function createBook(
 }
 
 export async function updateBook(
-  client: SupabaseClient | null,
-  userId: string | null,
+  accessToken: string | null,
   id: string,
   patch: Partial<BookDraftInput>,
 ): Promise<BookRecord> {
@@ -282,33 +295,13 @@ export async function updateBook(
     throw new Error(firstErr || 'Invalid book update fields.');
   }
 
-  if (client && userId) {
-    const { data, error } = await client
-      .from('books')
-      .update(parsed.data)
-      .eq('id', id)
-      .eq('user_id', userId)
-      .select('*')
-      .single();
-
-    if (error || !data) {
-      throw new Error(error?.message || 'Unable to update book record in Supabase.');
-    }
-
-    const updated = data as BookRecord;
-    if (parsed.data.title || parsed.data.description !== undefined || parsed.data.status) {
-      await client
-        .from('projects')
-        .update({
-          ...(parsed.data.title ? { name: parsed.data.title } : {}),
-          ...(parsed.data.description !== undefined ? { description: parsed.data.description } : {}),
-          ...(parsed.data.status ? { status: parsed.data.status } : {}),
-        })
-        .eq('id', updated.project_id)
-        .eq('user_id', userId);
-    }
-
-    return updated;
+  if (accessToken) {
+    const res = await apiRequest<{ book: BookRecord }>(`/api/books/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      accessToken,
+      body: parsed.data,
+    });
+    return res.book;
   }
 
   const existing = loadLocalBooks();
@@ -319,30 +312,25 @@ export async function updateBook(
     updatedRecord = { ...b, ...parsed.data, updated_at: now } as BookRecord;
     return updatedRecord;
   });
-
-  if (!updatedRecord) {
-    throw new Error('Book not found in local workspace.');
-  }
-
+  if (!updatedRecord) throw new Error('Book not found in local workspace.');
   saveLocalBooks(next);
   return updatedRecord;
 }
 
 export async function archiveBookRecord(
-  client: SupabaseClient | null,
-  userId: string | null,
+  accessToken: string | null,
   book: BookRecord,
 ): Promise<BookRecord> {
-  if (client && userId) {
-    const { data, error } = await client.rpc('archive_book', { p_book_id: book.id });
-    if (error || !data) {
-      throw new Error(error?.message || 'Unable to archive book.');
-    }
-    return data as BookRecord;
+  if (accessToken) {
+    const res = await apiRequest<{ book: BookRecord }>(
+      `/api/books/${encodeURIComponent(book.id)}/archive`,
+      { method: 'POST', accessToken },
+    );
+    return res.book;
   }
 
   const patch = computeArchivePatch(book);
-  const updated = await updateBook(null, null, book.id, patch);
+  const updated = await updateBook(null, book.id, patch);
   appendLocalProjectActivity(
     book.id,
     'Book archived',
@@ -353,20 +341,19 @@ export async function archiveBookRecord(
 }
 
 export async function restoreBookFromArchiveRecord(
-  client: SupabaseClient | null,
-  userId: string | null,
+  accessToken: string | null,
   book: BookRecord,
 ): Promise<BookRecord> {
-  if (client && userId) {
-    const { data, error } = await client.rpc('restore_book_from_archive', { p_book_id: book.id });
-    if (error || !data) {
-      throw new Error(error?.message || 'Unable to restore book.');
-    }
-    return data as BookRecord;
+  if (accessToken) {
+    const res = await apiRequest<{ book: BookRecord }>(
+      `/api/books/${encodeURIComponent(book.id)}/restore`,
+      { method: 'POST', accessToken },
+    );
+    return res.book;
   }
 
   const patch = computeRestoreFromArchivePatch(book);
-  const updated = await updateBook(null, null, book.id, patch);
+  const updated = await updateBook(null, book.id, patch);
   appendLocalProjectActivity(
     book.id,
     'Book restored',
@@ -376,32 +363,12 @@ export async function restoreBookFromArchiveRecord(
   return updated;
 }
 
-export async function deleteBook(
-  client: SupabaseClient | null,
-  userId: string | null,
-  id: string,
-): Promise<void> {
-  if (client && userId) {
-    const { data: deleted, error } = await client
-      .from('books')
-      .delete()
-      .eq('id', id)
-      .eq('user_id', userId)
-      .select('id, project_id')
-      .single();
-    if (error) {
-      throw new Error(error.message);
-    }
-    if (deleted?.project_id) {
-      const { count } = await client
-        .from('books')
-        .select('id', { count: 'exact', head: true })
-        .eq('project_id', deleted.project_id)
-        .eq('user_id', userId);
-      if (count === 0) {
-        await client.from('projects').delete().eq('id', deleted.project_id).eq('user_id', userId);
-      }
-    }
+export async function deleteBook(accessToken: string | null, id: string): Promise<void> {
+  if (accessToken) {
+    await apiRequest(`/api/books/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      accessToken,
+    });
     return;
   }
 
@@ -411,26 +378,19 @@ export async function deleteBook(
 }
 
 // =============================================================================
-// PROJECT VERSIONS / SNAPSHOTS
+// PROJECT VERSIONS / SNAPSHOTS (v1 + v2 compatible)
 // =============================================================================
 
 export async function listBookVersions(
-  client: SupabaseClient | null,
-  userId: string | null,
+  accessToken: string | null,
   bookId: string,
 ): Promise<ProjectVersionRecord[]> {
-  if (client && userId) {
-    const { data, error } = await client
-      .from('project_versions')
-      .select('*')
-      .eq('book_id', bookId)
-      .eq('user_id', userId)
-      .order('version_number', { ascending: false });
-
-    if (error) {
-      throw new Error(error.message);
-    }
-    return (data ?? []) as ProjectVersionRecord[];
+  if (accessToken) {
+    const res = await apiRequest<{ versions: ProjectVersionRecord[] }>(
+      `/api/books/${encodeURIComponent(bookId)}/versions`,
+      { accessToken },
+    );
+    return res.versions;
   }
 
   return loadLocalVersions()
@@ -439,8 +399,7 @@ export async function listBookVersions(
 }
 
 export async function createBookVersion(
-  client: SupabaseClient | null,
-  userId: string | null,
+  accessToken: string | null,
   book: BookRecord,
   label: string,
   summary: string,
@@ -450,18 +409,12 @@ export async function createBookVersion(
     throw new Error('Snapshot label is required.');
   }
 
-  if (client && userId) {
-    const { data, error } = await client.rpc('create_book_version', {
-      p_book_id: book.id,
-      p_version_label: parsed.data.version_label,
-      p_summary: parsed.data.summary,
-      p_version_kind: 'manual',
-    });
-
-    if (error || !data) {
-      throw new Error(error?.message || 'Could not create snapshot.');
-    }
-    return data as ProjectVersionRecord;
+  if (accessToken) {
+    const res = await apiRequest<{ version: ProjectVersionRecord }>(
+      `/api/books/${encodeURIComponent(book.id)}/versions`,
+      { method: 'POST', accessToken, body: parsed.data },
+    );
+    return res.version;
   }
 
   const all = loadLocalVersions();
@@ -471,32 +424,30 @@ export async function createBookVersion(
     book.id,
     'Snapshot created',
     `v${created.version_number} · ${created.version_label}`,
-    { version_id: created.id, version_number: created.version_number },
+    { version_id: created.id, version_number: created.version_number, schema_version: 2 },
   );
   return created;
 }
 
 export async function restoreBookVersion(
-  client: SupabaseClient | null,
-  userId: string | null,
+  accessToken: string | null,
   book: BookRecord,
   version: ProjectVersionRecord,
 ): Promise<{ book: BookRecord; recoveryVersion: ProjectVersionRecord }> {
-  if (client && userId) {
-    const { data, error } = await client.rpc('restore_book_version', {
-      p_book_id: book.id,
-      p_version_id: version.id,
-    });
-    if (error || !data) {
-      throw new Error(error?.message || 'Could not restore snapshot.');
-    }
+  // Validate snapshot integrity client-side before sending/restoring
+  const parsedSnap = parseVersionSnapshot(version.snapshot);
+
+  if (accessToken) {
+    const res = await apiRequest<{ book: BookRecord; recovery_version: ProjectVersionRecord }>(
+      `/api/books/${encodeURIComponent(book.id)}/versions/${encodeURIComponent(version.id)}/restore`,
+      { method: 'POST', accessToken },
+    );
     return {
-      book: data.book as BookRecord,
-      recoveryVersion: data.recovery_version as ProjectVersionRecord,
+      book: res.book,
+      recoveryVersion: res.recovery_version,
     };
   }
 
-  // Save automatic recovery snapshot of the current state before restoring
   const existingVersions = loadLocalVersions();
   const recoveryVersion = buildBookSnapshot(
     book,
@@ -507,8 +458,8 @@ export async function restoreBookVersion(
   );
   saveLocalVersions([recoveryVersion, ...existingVersions]);
 
-  const snap = version.snapshot;
-  const restored = await updateBook(null, null, book.id, {
+  const snap = parsedSnap.bookFields as Partial<BookRecord>;
+  const restored = await updateBook(null, book.id, {
     title: snap.title ?? book.title,
     subtitle: snap.subtitle ?? book.subtitle,
     description: snap.description ?? book.description,
@@ -523,7 +474,7 @@ export async function restoreBookVersion(
     ink_type: snap.ink_type ?? book.ink_type,
     bleed_config: snap.bleed_config ?? book.bleed_config,
     target_marketplace: snap.target_marketplace ?? book.target_marketplace,
-    keywords: snap.keywords ? [...snap.keywords] : [...book.keywords],
+    keywords: Array.isArray(snap.keywords) ? [...snap.keywords] : [...book.keywords],
     author_name: snap.author_name ?? book.author_name,
     publisher_name: snap.publisher_name ?? book.publisher_name,
     isbn: snap.isbn !== undefined ? snap.isbn : book.isbn,
@@ -540,6 +491,7 @@ export async function restoreBookVersion(
     {
       restored_version_id: version.id,
       recovery_version_id: recoveryVersion.id,
+      schema_version: parsedSnap.schemaVersion,
     },
   );
 
@@ -551,23 +503,15 @@ export async function restoreBookVersion(
 // =============================================================================
 
 export async function listBookActivities(
-  client: SupabaseClient | null,
-  userId: string | null,
+  accessToken: string | null,
   bookId: string,
 ): Promise<ProjectActivityRecord[]> {
-  if (client && userId) {
-    const { data, error } = await client
-      .from('project_activities')
-      .select('*')
-      .eq('book_id', bookId)
-      .eq('user_id', userId)
-      .order('created_at', { ascending: false })
-      .limit(100);
-
-    if (error) {
-      throw new Error(error.message);
-    }
-    return (data ?? []) as ProjectActivityRecord[];
+  if (accessToken) {
+    const res = await apiRequest<{ activities: ProjectActivityRecord[] }>(
+      `/api/books/${encodeURIComponent(bookId)}/activities`,
+      { accessToken },
+    );
+    return res.activities;
   }
 
   return loadLocalProjectActivities()
@@ -576,27 +520,22 @@ export async function listBookActivities(
 }
 
 export async function recordBookActivity(
-  client: SupabaseClient | null,
-  userId: string | null,
+  accessToken: string | null,
   bookId: string,
   action: string,
   summary: string,
   metadata: Record<string, unknown> = {},
 ): Promise<ProjectActivityRecord | null> {
-  if (client && userId) {
-    const { data, error } = await client
-      .from('project_activities')
-      .insert({
-        book_id: bookId,
-        user_id: userId,
-        action,
-        summary,
-        metadata,
-      })
-      .select('*')
-      .single();
-    if (error) return null;
-    return data as ProjectActivityRecord;
+  if (accessToken) {
+    try {
+      const res = await apiRequest<{ activity: ProjectActivityRecord }>(
+        `/api/books/${encodeURIComponent(bookId)}/activities`,
+        { method: 'POST', accessToken, body: { action, summary, metadata } },
+      );
+      return res.activity;
+    } catch {
+      return null;
+    }
   }
 
   return appendLocalProjectActivity(bookId, action, summary, metadata);

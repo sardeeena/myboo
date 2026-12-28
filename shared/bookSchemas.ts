@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 /**
- * Shared Zod validation schemas used by both the Express API server and frontend.
+ * Shared Zod validation schemas used by both Express API server and frontend.
  * Guarantees consistent validation and sanitization rules across all CRUD boundaries.
  */
 
@@ -47,6 +47,30 @@ const optionalIsbnSchema = z
       return /^(?:\d{10}|\d{13})$/.test(digits);
     },
     { message: 'ISBN must be 10 or 13 digits (hyphens allowed).' },
+  )
+  .nullable()
+  .optional()
+  .transform((val) => {
+    if (val === undefined) return undefined;
+    if (val === null || val.trim() === '') return null;
+    return val.trim();
+  });
+
+const optionalHttpUrlSchema = z
+  .string()
+  .trim()
+  .max(2048)
+  .refine(
+    (val) => {
+      if (!val) return true;
+      try {
+        const parsed = new URL(val);
+        return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+      } catch {
+        return false;
+      }
+    },
+    { message: 'URL must start with http:// or https://.' },
   )
   .nullable()
   .optional()
@@ -107,6 +131,13 @@ export function normalizeBookInk(
 
 export const bookCreateSchema = bookBaseSchema
   .superRefine((data, ctx) => {
+    if (data.book_format === 'hardcover' && data.interior_type === 'standard_color') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['interior_type'],
+        message: 'Standard Color is not supported for Amazon KDP hardcover books.',
+      });
+    }
     if (
       data.book_format !== 'ebook' &&
       (data.interior_type === 'standard_color' || data.interior_type === 'premium_color') &&
@@ -137,6 +168,13 @@ export const bookUpdateSchema = bookBaseSchema
   .partial()
   .strict()
   .superRefine((data, ctx) => {
+    if (data.book_format === 'hardcover' && data.interior_type === 'standard_color') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['interior_type'],
+        message: 'Standard Color is not supported for Amazon KDP hardcover books.',
+      });
+    }
     if (
       data.interior_type &&
       data.paper_type &&
@@ -161,6 +199,180 @@ export const bookUpdateSchema = bookBaseSchema
     }
     return out;
   });
+
+// =============================================================================
+// PHASE 3: RESEARCH LAB SCHEMAS
+// =============================================================================
+
+export const researchCategoryEnum = z.enum([
+  'niche',
+  'audience',
+  'topic',
+  'keyword',
+  'competitor',
+  'concept_comparison',
+  'differentiation',
+  'content_gap',
+]);
+
+export const researchProvenanceEnum = z.enum([
+  'sourced_fact',
+  'user_provided',
+  'ai_estimate',
+  'ai_suggestion',
+]);
+
+export const confidenceLevelEnum = z.enum(['high', 'medium', 'low', 'unverified']);
+
+export const researchRecordCreateSchema = z
+  .object({
+    book_id: z.string().uuid().nullable().optional(),
+    collection_id: z.string().uuid().nullable().optional(),
+    topic: z.string().trim().min(1, 'Topic or title is required').max(200),
+    record_type: researchCategoryEnum,
+    source_kind: researchProvenanceEnum,
+    source_title: z.string().trim().max(240).default(''),
+    source_url: optionalHttpUrlSchema,
+    source_author: z.string().trim().max(160).default(''),
+    retrieved_at: z.string().trim().max(40).nullable().optional(),
+    confidence: confidenceLevelEnum.default('unverified'),
+    notes: z.string().trim().max(5000).default(''),
+    content: z.record(z.string(), z.unknown()).default({}),
+  })
+  .superRefine((data, ctx) => {
+    if (data.source_kind === 'sourced_fact' && !data.source_url && !data.source_title.trim()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['source_title'],
+        message: 'A sourced fact must include a source title or source URL.',
+      });
+    }
+  });
+
+export const researchRecordUpdateSchema = z
+  .object({
+    collection_id: z.string().uuid().nullable().optional(),
+    topic: z.string().trim().min(1).max(200).optional(),
+    record_type: researchCategoryEnum.optional(),
+    source_kind: researchProvenanceEnum.optional(),
+    source_title: z.string().trim().max(240).optional(),
+    source_url: optionalHttpUrlSchema,
+    source_author: z.string().trim().max(160).optional(),
+    retrieved_at: z.string().trim().max(40).nullable().optional(),
+    confidence: confidenceLevelEnum.optional(),
+    notes: z.string().trim().max(5000).optional(),
+    content: z.record(z.string(), z.unknown()).optional(),
+  })
+  .strict();
+
+export const researchCollectionCreateSchema = z.object({
+  book_id: z.string().uuid().nullable().optional(),
+  name: z.string().trim().min(1, 'Collection name is required').max(140),
+  description: z.string().trim().max(600).default(''),
+});
+
+// =============================================================================
+// PHASE 3: BOOK PLANNER & APPROVAL GATE SCHEMAS
+// =============================================================================
+
+export const planApprovalStatusEnum = z.enum([
+  'draft',
+  'review_required',
+  'approved',
+  'changes_requiring_reapproval',
+]);
+
+export const sectionKindEnum = z.enum([
+  'front_matter',
+  'introduction',
+  'chapter',
+  'unit',
+  'section',
+  'activity_block',
+  'review',
+  'answer_key',
+  'back_matter',
+]);
+
+export const activityTypeEnum = z.enum([
+  'tracing',
+  'handwriting',
+  'matching',
+  'counting',
+  'coloring',
+  'observation',
+  'puzzles',
+  'word_recognition',
+  'drawing',
+  'reading_comprehension',
+  'review_exercise',
+  'story_spread',
+  'title_intro',
+  'answer_key',
+]);
+
+export const difficultyLevelEnum = z.enum(['introductory', 'beginner', 'developing', 'confident', 'challenge']);
+export const contentDensityEnum = z.enum(['light', 'balanced', 'dense']);
+export const pageApprovalStatusEnum = z.enum(['draft', 'in_review', 'approved', 'rejected']);
+
+export const bookPlanConceptSchema = z.object({
+  educational_purpose: z.string().trim().max(2000).default(''),
+  core_learning_promise: z.string().trim().max(1000).default(''),
+  audience_notes: z.string().trim().max(1500).default(''),
+  differentiation: z.string().trim().max(1500).default(''),
+  reading_level: z.string().trim().max(120).default(''),
+  front_matter_pages: z.coerce.number().int().min(0).max(40).default(4),
+  back_matter_pages: z.coerce.number().int().min(0).max(40).default(2),
+  answer_key_pages: z.coerce.number().int().min(0).max(120).default(0),
+});
+
+export const learningObjectiveSchema = z.object({
+  id: z.string().min(1).max(80),
+  kind: z.enum(['main', 'supporting']),
+  title: z.string().trim().min(1).max(240),
+  skills: z.string().trim().max(400).default(''),
+  outcome: z.string().trim().max(600).default(''),
+  difficulty: difficultyLevelEnum.default('beginner'),
+  age_appropriate_note: z.string().trim().max(300).default(''),
+});
+
+export const bookSectionSchema = z.object({
+  id: z.string().min(1).max(80),
+  order_index: z.number().int().min(0),
+  title: z.string().trim().min(1).max(160),
+  kind: sectionKindEnum.default('section'),
+  allocated_pages: z.coerce.number().int().min(0).max(828).default(8),
+  summary: z.string().trim().max(600).default(''),
+});
+
+export const plannedPageSchema = z.object({
+  id: z.string().min(1).max(80),
+  page_number: z.number().int().min(1).max(828),
+  section_id: z.string().min(1).max(80),
+  title: z.string().trim().min(1).max(200),
+  purpose: z.string().trim().max(500).default(''),
+  learning_objective_id: z.string().max(80).nullable().optional(),
+  activity_type: activityTypeEnum.default('tracing'),
+  difficulty: difficultyLevelEnum.default('beginner'),
+  content_brief: z.string().trim().max(1500).default(''),
+  illustration_requirements: z.string().trim().max(1000).default(''),
+  requires_answer_key: z.boolean().default(false),
+  density: contentDensityEnum.default('balanced'),
+  approval_status: pageApprovalStatusEnum.default('draft'),
+});
+
+export const bookPlanUpsertSchema = z.object({
+  concept: bookPlanConceptSchema,
+  objectives: z.array(learningObjectiveSchema).max(60).default([]),
+  sections: z.array(bookSectionSchema).max(80).default([]),
+  pages: z.array(plannedPageSchema).max(828).default([]),
+  notes: z.string().trim().max(3000).default(''),
+});
+
+export const planApprovalActionSchema = z.object({
+  action: z.enum(['request_review', 'approve', 'reopen']),
+  note: z.string().trim().max(500).default(''),
+});
 
 export const createVersionSchema = z.object({
   version_label: z.string().trim().min(1, 'Snapshot label is required').max(120),

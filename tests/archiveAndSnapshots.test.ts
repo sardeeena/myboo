@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { parseVersionSnapshot } from '../shared/snapshotSchema.ts';
 import {
   buildBookSnapshot,
   computeArchivePatch,
@@ -36,7 +37,7 @@ const sampleBook: BookRecord = {
   updated_at: '2026-01-01T00:00:00.000Z',
 };
 
-describe('Archive Status Preservation & Snapshots', () => {
+describe('Archive Status Preservation & Versioned Snapshots', () => {
   it('preserves previous workflow status when archiving and restores it cleanly', () => {
     const archivePatch = computeArchivePatch(sampleBook);
     assert.equal(archivePatch.status, 'archived');
@@ -50,7 +51,7 @@ describe('Archive Status Preservation & Snapshots', () => {
     assert.equal(restorePatch.is_archived, false);
   });
 
-  it('increments version numbers deterministically and isolates snapshot copies', () => {
+  it('writes schema v2 snapshot envelopes and isolates copies across versions', () => {
     const v1 = buildBookSnapshot(sampleBook, [], 'Initial spec', 'Locked 90 pages', 'manual');
     assert.equal(v1.version_number, 1);
     assert.equal(v1.version_kind, 'manual');
@@ -64,7 +65,27 @@ describe('Archive Status Preservation & Snapshots', () => {
     );
     assert.equal(v2.version_number, 2);
     assert.equal(v2.version_kind, 'auto_recovery');
-    assert.equal(v1.snapshot.target_page_count, 90);
-    assert.equal(v2.snapshot.target_page_count, 100);
+
+    const parsed1 = parseVersionSnapshot(v1.snapshot);
+    const parsed2 = parseVersionSnapshot(v2.snapshot);
+    assert.equal(parsed1.schemaVersion, 2);
+    assert.equal(parsed2.schemaVersion, 2);
+    assert.equal(parsed1.bookFields.target_page_count, 90);
+    assert.equal(parsed2.bookFields.target_page_count, 100);
+  });
+
+  it('maintains backward compatibility with legacy v1 flat snapshots and rejects corrupted payloads', () => {
+    const legacy = parseVersionSnapshot({
+      title: 'Legacy Workbook',
+      trim_size: '6x9',
+      target_page_count: 72,
+    });
+    assert.equal(legacy.schemaVersion, 1);
+    assert.equal(legacy.bookFields.title, 'Legacy Workbook');
+    assert.equal(legacy.bookFields.target_page_count, 72);
+
+    assert.throws(() => parseVersionSnapshot(null));
+    assert.throws(() => parseVersionSnapshot('invalid-string'));
+    assert.throws(() => parseVersionSnapshot({ schema_version: 2, book: 'bad' }));
   });
 });

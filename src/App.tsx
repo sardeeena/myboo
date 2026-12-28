@@ -7,10 +7,12 @@ import { SetupBanner } from './components/SetupBanner.tsx';
 import { Sidebar } from './components/Sidebar.tsx';
 import { TopBar } from './components/TopBar.tsx';
 import { StudioProvider, useStudio } from './context/StudioContext.tsx';
+import { BookPlannerView } from './modules/BookPlannerView.tsx';
 import { BookWorkspaceView } from './modules/BookWorkspaceView.tsx';
 import { DashboardView } from './modules/DashboardView.tsx';
 import { MyBooksView } from './modules/MyBooksView.tsx';
 import { PhaseWorkspaceView } from './modules/PhaseWorkspaceView.tsx';
+import { ResearchLabView } from './modules/ResearchLabView.tsx';
 import { SettingsView } from './modules/SettingsView.tsx';
 import { NAV_MODULES } from './types/studio.ts';
 
@@ -31,6 +33,8 @@ function StudioShell() {
     if (activeNav === 'dashboard') return <DashboardView />;
     if (activeNav === 'books') return <MyBooksView />;
     if (activeNav === 'book_workspace') return <BookWorkspaceView />;
+    if (activeNav === 'research') return <ResearchLabView />;
+    if (activeNav === 'planner') return <BookPlannerView />;
     if (activeNav === 'settings') return <SettingsView />;
     if (currentModule) return <PhaseWorkspaceView module={currentModule} />;
     return <DashboardView />;

@@ -186,14 +186,14 @@ export const NAV_MODULES: NavModuleMeta[] = [
     label: 'Research Lab',
     group: 'workflow',
     phase: 3,
-    status: 'planned',
+    status: 'active',
     summary:
-      'Structured niche, age-group, topic, keyword, and concept comparison notes separating sourced facts, user notes, and AI estimates.',
-    tables: ['research_records'],
+      'Structured niche, age-group, topic, keyword, competitor, and concept comparison notes separating sourced facts, user notes, and AI estimates.',
+    tables: ['research_records', 'research_collections'],
     capabilities: [
       'Niche, audience, and age-group worksheets',
       'Keyword and topic bank with explicit source provenance',
-      'Concept comparison records linked directly to books',
+      'Concept and competitor comparison records linked directly to books',
       'No scraped marketplace figures or fabricated sales claims',
     ],
   },
@@ -202,10 +202,10 @@ export const NAV_MODULES: NavModuleMeta[] = [
     label: 'Book Planner',
     group: 'workflow',
     phase: 3,
-    status: 'planned',
+    status: 'active',
     summary:
       'Define learning objectives, section architecture, page-by-page outlines, activity types, and difficulty progression before writing.',
-    tables: ['book_pages', 'books'],
+    tables: ['book_plans', 'book_plan_approvals', 'books'],
     capabilities: [
       'Learning objectives and educational level mapping',
       'Section and chapter breakdown with page allocations',
