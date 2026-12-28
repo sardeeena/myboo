@@ -31,9 +31,15 @@ MyBoo Book Studio uses **Supabase** exclusively for PostgreSQL persistence, user
    - `public.character_visual_references` (immutable versioned character references linked to the Continuity Bible, single-approved partial unique index, no DELETE policy).
    - Extended `public.illustrations` columns (`plan_page_id`, `collection_id`, `style_id`, `style_snapshot`, `character_ref_id`, `character_key`, `asset_kind`, `placement_mode`, `aspect_ratio`, `image_size`, `resolution_dpi`, `version_group_id`, `version_number`, `parent_illustration_id`, `action_type`, `prompt_spec`, `negative_prompt`, `is_current_approved`, `validation_report`, `sha256_hash`, `generation_id`, `error_message`, `tags`) plus composite same-user/same-book FKs and DELETE policy refusing approved assets.
    - Atomic `public.approve_character_reference(uuid, uuid)` and `public.accept_illustration_to_page(...)` RPCs (`SECURITY INVOKER`, `SET search_path = ''`) preserving editable text layers in `page_elements`.
-7. Verify that all **23 tables** exist in **Table Editor** with **RLS enabled**:
-   `profiles`, `projects`, `books`, `templates`, `book_pages`, `page_elements`, `characters`, `illustrations`, `illustration_collections`, `illustration_styles`, `character_visual_references`, `ai_generations`, `validation_reports`, `project_versions`, `project_activities`, `exports`, `research_collections`, `research_records`, `book_plans`, `book_plan_approvals`, `book_continuity`, `writer_drafts`, `publishing_metadata`.
-8. Verify in **Storage** that two **private** buckets exist with `SELECT`, `INSERT`, `UPDATE`, and `DELETE` owner policies using `public.owns_book_storage_path(name)`:
+7. Paste and execute **`supabase/migrations/0006_phase6_page_designer.sql`**. This adds:
+   - Extended `public.book_pages` (`revision_number`, `page_width_pt`, `page_height_pt`, `bleed_enabled`, `validation_report`).
+   - Extended `public.page_elements` (16 structured element types, `visible`, `group_id`, `name`, composite same-book `illustration_id` FK).
+   - Extended `public.templates` (`description`, `page_type`).
+   - Immutable `public.page_versions` (SELECT/INSERT own only, no UPDATE/DELETE policy) with composite owner FKs.
+   - Five `SECURITY INVOKER` (`SET search_path = ''`) RPCs: `save_page_layout` (optimistic concurrency raising SQLSTATE `40001`), `reorder_book_pages`, `duplicate_book_page`, `create_page_version`, and `restore_page_version` (saves `auto_recovery` snapshot before restoring).
+8. Verify that all **24 tables** exist in **Table Editor** with **RLS enabled**:
+   `profiles`, `projects`, `books`, `templates`, `book_pages`, `page_elements`, `page_versions`, `characters`, `illustrations`, `illustration_collections`, `illustration_styles`, `character_visual_references`, `ai_generations`, `validation_reports`, `project_versions`, `project_activities`, `exports`, `research_collections`, `research_records`, `book_plans`, `book_plan_approvals`, `book_continuity`, `writer_drafts`, `publishing_metadata`.
+9. Verify in **Storage** that two **private** buckets exist with `SELECT`, `INSERT`, `UPDATE`, and `DELETE` owner policies using `public.owns_book_storage_path(name)`:
    - `book-assets` (images up to 15 MB)
    - `book-exports` (PDF/ZIP files up to 100 MB)
 
@@ -94,7 +100,7 @@ Do not run `supabase/seed.sql` in production without replacing `:USER_ID` with a
 
 ## 7. Security Checklist Before Launch
 
-- Confirm RLS is enabled on all 23 tables in `public`.
+- Confirm RLS is enabled on all 24 tables in `public`.
 - Confirm `book-assets` and `book-exports` remain **Private**.
 - Confirm AI keys (`GEMINI_API_KEY`, `AI_IMAGE_API_KEY`) are never exposed to client code or committed to Git.
 - Verify no unused service-role keys are placed in app hosting environment variables.

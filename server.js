@@ -8,7 +8,7 @@ import { fileURLToPath } from "url";
 import crypto2 from "node:crypto";
 import express from "express";
 import { rateLimit } from "express-rate-limit";
-import { z as z4 } from "zod";
+import { z as z5 } from "zod";
 
 // server/config.ts
 import "dotenv/config";
@@ -571,6 +571,15 @@ var uuidParamSchema = z.string().uuid("Invalid identifier format");
 import { z as z2 } from "zod";
 
 // shared/kdpSpecs.ts
+var KDP_RULESET_METADATA = {
+  version: "kdp-print-rules-2026-12-28",
+  verifiedDate: "2026-12-28",
+  sourceUrls: [
+    "https://kdp.amazon.com/en_US/help/topic/G201834180",
+    "https://kdp.amazon.com/en_US/help/topic/GVBQ3CMEQW3W2VL6",
+    "https://kdp.amazon.com/cover-templates"
+  ]
+};
 var STANDARD_PAPERBACK_LIMITS = {
   black_and_white_white: { min: 24, max: 828 },
   black_and_white_cream: { min: 24, max: 776 },
@@ -703,8 +712,43 @@ var KDP_TRIM_CATALOG = [
     hardcoverLimits: UNSUPPORTED_HARDCOVER_LIMITS
   }
 ];
+var KDP_SPINE_MULTIPLIER_IN = {
+  black_and_white_white: 2252e-6,
+  black_and_white_cream: 25e-4,
+  standard_color_white: 2252e-6,
+  premium_color_white: 2347e-6
+};
+var KDP_CONSTANTS = {
+  paperbackBleedIn: 0.125,
+  paperbackSpineTextMinPages: 79,
+  hardcoverSpineTextMinPages: 80,
+  hardcoverSpineAllowanceIn: 0.189,
+  // ~4.8 mm case laminate board allowance (estimate)
+  hardcoverWrapIn: 0.591,
+  // ~15 mm wrap on all 4 outer edges (estimate)
+  hardcoverHingeIn: 0.394,
+  // ~10 mm hinge channel each side of spine (estimate)
+  outsideMarginNoBleedIn: 0.25,
+  outsideMarginWithBleedIn: 0.375,
+  minDpi: 300,
+  barcodeWidthIn: 2,
+  barcodeHeightIn: 1.2,
+  inchesToMm: 25.4
+};
 function findTrimDefinition(trimSize) {
   return KDP_TRIM_CATALOG.find((t) => t.value === trimSize) ?? null;
+}
+function resolveComboKey(interiorType, paperType) {
+  if (interiorType === "black_and_white") {
+    return paperType === "cream" ? "black_and_white_cream" : "black_and_white_white";
+  }
+  if (paperType !== "white") return null;
+  return interiorType === "standard_color" ? "standard_color_white" : "premium_color_white";
+}
+function getSpineMultiplierIn(interiorType, paperType) {
+  if (interiorType === "standard_color") return KDP_SPINE_MULTIPLIER_IN.standard_color_white;
+  if (interiorType === "premium_color") return KDP_SPINE_MULTIPLIER_IN.premium_color_white;
+  return paperType === "cream" ? KDP_SPINE_MULTIPLIER_IN.black_and_white_cream : KDP_SPINE_MULTIPLIER_IN.black_and_white_white;
 }
 function getGutterMarginIn(pageCount) {
   if (pageCount <= 150) return 0.375;
@@ -712,6 +756,275 @@ function getGutterMarginIn(pageCount) {
   if (pageCount <= 500) return 0.625;
   if (pageCount <= 700) return 0.75;
   return 0.875;
+}
+function getExactPageCountBounds(format, trim, interiorType, paperType) {
+  if (format === "ebook" || !trim) return null;
+  const combo = resolveComboKey(interiorType, paperType);
+  if (!combo) return null;
+  return format === "hardcover" ? trim.hardcoverLimits[combo] : trim.paperbackLimits[combo];
+}
+function roundTo(n, digits = 3) {
+  const factor = 10 ** digits;
+  return Math.round(n * factor) / factor;
+}
+function evaluateKdpSpecs(input) {
+  const checks = [];
+  const trim = input.trim_size ? findTrimDefinition(input.trim_size) : null;
+  const pages = Math.max(0, Math.floor(Number(input.target_page_count) || 0));
+  const isPrint = input.book_format !== "ebook";
+  const baseMeta = {
+    rulesetVersion: KDP_RULESET_METADATA.version,
+    verifiedDate: KDP_RULESET_METADATA.verifiedDate,
+    sourceUrls: KDP_RULESET_METADATA.sourceUrls,
+    selectedSpecs: { ...input }
+  };
+  if (!isPrint) {
+    checks.push({
+      id: "format_ebook",
+      label: "Digital format",
+      severity: "pass",
+      kind: "advisory",
+      message: "eBooks do not use fixed print trim sizes, bleed, or spine dimensions."
+    });
+    return {
+      ...baseMeta,
+      isPrint: false,
+      trim,
+      pageBounds: null,
+      insideMarginIn: 0,
+      outsideMarginIn: 0,
+      topBottomMarginIn: 0,
+      interiorPdfWidthIn: 0,
+      interiorPdfHeightIn: 0,
+      spineMultiplierIn: 0,
+      spineWidthIn: 0,
+      spineWidthMm: 0,
+      spineTextAllowed: false,
+      spineTextMinPages: 0,
+      coverFullWidthIn: 0,
+      coverFullHeightIn: 0,
+      coverFullWidthMm: 0,
+      coverFullHeightMm: 0,
+      coverEdgeAllowanceIn: 0,
+      hingeWidthIn: 0,
+      isHardcoverEstimate: false,
+      minRecommendedDpi: KDP_CONSTANTS.minDpi,
+      checks,
+      errors: [],
+      warnings: [],
+      errorCount: 0,
+      warningCount: 0,
+      passedCount: 1,
+      isEligible: true
+    };
+  }
+  if (!input.trim_size || !input.trim_size.trim()) {
+    checks.push({
+      id: "trim_missing",
+      label: "Trim size selection",
+      severity: "error",
+      kind: "missing_selection",
+      message: "No trim size selected. Choose a supported KDP trim size."
+    });
+  } else if (!trim) {
+    checks.push({
+      id: "trim_unknown",
+      label: "Trim size",
+      severity: "error",
+      kind: "unsupported_combination",
+      message: `Trim size "${input.trim_size}" is not in the supported KDP catalog (${KDP_RULESET_METADATA.version}).`
+    });
+  } else if (input.book_format === "paperback" && !trim.paperbackSupported) {
+    checks.push({
+      id: "trim_format",
+      label: "Trim size eligibility",
+      severity: "error",
+      kind: "unsupported_combination",
+      message: `${trim.label} is not supported for paperback. Choose another trim size or switch format to hardcover.`
+    });
+  } else if (input.book_format === "hardcover" && !trim.hardcoverSupported) {
+    checks.push({
+      id: "trim_format",
+      label: "Trim size eligibility",
+      severity: "error",
+      kind: "unsupported_combination",
+      message: `${trim.label} is not supported for KDP hardcover. Supported hardcover trims: 5.5"\xD78.5", 6"\xD79", 6.14"\xD79.21", 7"\xD710", and 8.25"\xD711".`
+    });
+  } else {
+    checks.push({
+      id: "trim_format",
+      label: "Trim size eligibility",
+      severity: "pass",
+      kind: "advisory",
+      message: `${trim.label} is supported for ${input.book_format} (${trim.isLargeTrim ? "large trim" : "regular trim"}).`
+    });
+  }
+  if (input.book_format === "hardcover" && input.interior_type === "standard_color") {
+    checks.push({
+      id: "hardcover_standard_color_unsupported",
+      label: "Hardcover ink compatibility",
+      severity: "error",
+      kind: "unsupported_combination",
+      message: "Standard Color ink is NOT supported for Amazon KDP hardcover books. Choose Black & White or Premium Color on white paper."
+    });
+  }
+  const colorRequiresWhite = (input.interior_type === "standard_color" || input.interior_type === "premium_color") && input.paper_type !== "white";
+  if (colorRequiresWhite) {
+    checks.push({
+      id: "paper_ink_compat",
+      label: "Paper & ink compatibility",
+      severity: "error",
+      kind: "unsupported_combination",
+      message: "Color interiors (Standard Color and Premium Color) require white paper on KDP."
+    });
+  } else if (!(input.book_format === "hardcover" && input.interior_type === "standard_color")) {
+    checks.push({
+      id: "paper_ink_compat",
+      label: "Paper & ink compatibility",
+      severity: "pass",
+      kind: "advisory",
+      message: input.interior_type === "black_and_white" ? `Black & white interior on ${input.paper_type} paper is compatible.` : `${input.interior_type === "standard_color" ? "Standard" : "Premium"} color on white paper is compatible for ${input.book_format}.`
+    });
+  }
+  const expectedInk = input.interior_type === "black_and_white" ? "black" : "color";
+  if (input.ink_type !== expectedInk) {
+    checks.push({
+      id: "ink_sync",
+      label: "Ink setting consistency",
+      severity: "warning",
+      kind: "consistency",
+      message: `Ink type ("${input.ink_type}") differs from interior type ("${input.interior_type}"). Saving will normalize ink to "${expectedInk}".`
+    });
+  }
+  const pageBounds = getExactPageCountBounds(
+    input.book_format,
+    trim,
+    input.interior_type,
+    input.paper_type
+  );
+  if (pages <= 0) {
+    checks.push({
+      id: "page_count_missing",
+      label: "Page count selection",
+      severity: "error",
+      kind: "missing_selection",
+      message: "Enter a positive target page count."
+    });
+  } else if (pageBounds) {
+    if (pages < pageBounds.min || pages > pageBounds.max) {
+      checks.push({
+        id: "page_count_bounds",
+        label: "Page count limits",
+        severity: "error",
+        kind: "range_limit",
+        message: `Page count (${pages}) must be between ${pageBounds.min} and ${pageBounds.max} pages for ${trim?.value ?? input.trim_size} ${input.book_format} (${input.interior_type}, ${input.paper_type} paper).`
+      });
+    } else {
+      checks.push({
+        id: "page_count_bounds",
+        label: "Page count limits",
+        severity: "pass",
+        kind: "advisory",
+        message: `${pages} pages falls within the exact ${pageBounds.min}\u2013${pageBounds.max} page range for ${trim?.value ?? input.trim_size}.`
+      });
+    }
+  }
+  if (pages > 0 && pages % 2 !== 0) {
+    checks.push({
+      id: "even_pages",
+      label: "Even page count",
+      severity: "warning",
+      kind: "advisory",
+      message: "Odd page counts are rounded up to an even number during KDP print manufacturing (an extra blank page is appended)."
+    });
+  }
+  const spineTextMinPages = input.book_format === "hardcover" ? KDP_CONSTANTS.hardcoverSpineTextMinPages : KDP_CONSTANTS.paperbackSpineTextMinPages;
+  const spineTextAllowed = pages >= spineTextMinPages;
+  checks.push({
+    id: "spine_text",
+    label: "Spine text eligibility",
+    severity: spineTextAllowed ? "pass" : "warning",
+    kind: "advisory",
+    message: spineTextAllowed ? `At ${pages} pages, spine text is permitted (minimum ${spineTextMinPages} pages).` : `Spine text is not permitted below ${spineTextMinPages} pages for ${input.book_format}. Keep the spine blank.`
+  });
+  if (input.book_format === "hardcover") {
+    checks.push({
+      id: "hardcover_verify",
+      label: "Hardcover cover template required",
+      severity: "warning",
+      kind: "advisory",
+      message: 'Hardcover wraparound dimensions are estimates (+0.189" board allowance, 0.591" wrap, 0.394" hinges). Always verify final artwork against https://kdp.amazon.com/cover-templates before upload.'
+    });
+  }
+  checks.push({
+    id: "bleed_info",
+    label: "Interior bleed & margins",
+    severity: "pass",
+    kind: "advisory",
+    message: input.bleed_config === "bleed" ? 'Bleed enabled: interior PDF adds +0.125" width and +0.25" height. Outside, top, and bottom margins must be at least 0.375".' : 'No bleed: interior PDF matches exact trim dimensions. Outside, top, and bottom margins must be at least 0.25".'
+  });
+  const widthIn = trim?.widthIn ?? 8.5;
+  const heightIn = trim?.heightIn ?? 11;
+  const hasBleed = input.bleed_config === "bleed";
+  const insideMarginIn = getGutterMarginIn(pages);
+  const outsideMarginIn = hasBleed ? KDP_CONSTANTS.outsideMarginWithBleedIn : KDP_CONSTANTS.outsideMarginNoBleedIn;
+  const topBottomMarginIn = outsideMarginIn;
+  const interiorPdfWidthIn = roundTo(
+    hasBleed ? widthIn + KDP_CONSTANTS.paperbackBleedIn : widthIn,
+    3
+  );
+  const interiorPdfHeightIn = roundTo(
+    hasBleed ? heightIn + KDP_CONSTANTS.paperbackBleedIn * 2 : heightIn,
+    3
+  );
+  const spineMultiplierIn = getSpineMultiplierIn(input.interior_type, input.paper_type);
+  const isHardcover = input.book_format === "hardcover";
+  const spineWidthIn = roundTo(
+    pages * spineMultiplierIn + (isHardcover ? KDP_CONSTANTS.hardcoverSpineAllowanceIn : 0),
+    3
+  );
+  const spineWidthMm = roundTo(spineWidthIn * KDP_CONSTANTS.inchesToMm, 2);
+  const coverEdgeAllowanceIn = isHardcover ? KDP_CONSTANTS.hardcoverWrapIn : KDP_CONSTANTS.paperbackBleedIn;
+  const hingeWidthIn = isHardcover ? KDP_CONSTANTS.hardcoverHingeIn : 0;
+  const coverFullWidthIn = roundTo(
+    coverEdgeAllowanceIn + widthIn + hingeWidthIn + spineWidthIn + hingeWidthIn + widthIn + coverEdgeAllowanceIn,
+    3
+  );
+  const coverFullHeightIn = roundTo(coverEdgeAllowanceIn * 2 + heightIn, 3);
+  const errors = checks.filter((c) => c.severity === "error");
+  const warnings = checks.filter((c) => c.severity === "warning");
+  const passedCount = checks.filter((c) => c.severity === "pass").length;
+  return {
+    ...baseMeta,
+    isPrint: true,
+    trim,
+    pageBounds,
+    insideMarginIn,
+    outsideMarginIn,
+    topBottomMarginIn,
+    interiorPdfWidthIn,
+    interiorPdfHeightIn,
+    spineMultiplierIn,
+    spineWidthIn,
+    spineWidthMm,
+    spineTextAllowed,
+    spineTextMinPages,
+    coverFullWidthIn,
+    coverFullHeightIn,
+    coverFullWidthMm: roundTo(coverFullWidthIn * KDP_CONSTANTS.inchesToMm, 2),
+    coverFullHeightMm: roundTo(coverFullHeightIn * KDP_CONSTANTS.inchesToMm, 2),
+    coverEdgeAllowanceIn,
+    hingeWidthIn,
+    isHardcoverEstimate: isHardcover,
+    minRecommendedDpi: KDP_CONSTANTS.minDpi,
+    checks,
+    errors,
+    warnings,
+    errorCount: errors.length,
+    warningCount: warnings.length,
+    passedCount,
+    isEligible: errors.length === 0
+  };
 }
 
 // shared/writerSchemas.ts
@@ -918,10 +1231,10 @@ function convertWriterContentToPageElements(content, trimSize, marginIn = 0.625)
   const maxY = pt(pageH - marginIn);
   const elements = [];
   let cursorY = pt(marginIn);
-  let z5 = 0;
+  let z6 = 0;
   elements.push({
     element_type: "heading",
-    z_index: z5++,
+    z_index: z6++,
     x: startX,
     y: cursorY,
     width: usableW,
@@ -942,7 +1255,7 @@ function convertWriterContentToPageElements(content, trimSize, marginIn = 0.625)
     const yPos = Math.min(cursorY, Math.max(pt(marginIn), maxY - height));
     elements.push({
       element_type: BLOCK_TYPE_TO_ELEMENT[block.type],
-      z_index: z5++,
+      z_index: z6++,
       x: startX,
       y: yPos,
       width: usableW,
@@ -967,7 +1280,7 @@ function convertWriterContentToPageElements(content, trimSize, marginIn = 0.625)
     const yPos = Math.min(cursorY, Math.max(pt(marginIn), maxY - height));
     elements.push({
       element_type: "answer_area",
-      z_index: z5++,
+      z_index: z6++,
       x: startX,
       y: yPos,
       width: usableW,
@@ -1417,6 +1730,414 @@ function convertIllustrationToPageElement(input) {
       objectFit: input.placementMode === "full_page" || input.placementMode === "background" ? "cover" : "contain",
       opacity: input.placementMode === "background" ? 0.28 : 1
     }
+  };
+}
+
+// shared/pageDesignerSchemas.ts
+import { z as z4 } from "zod";
+var PT_PER_INCH = 72;
+var DESIGNER_ELEMENT_TYPES = [
+  "text",
+  "heading",
+  "instruction",
+  "caption",
+  "page_number",
+  "image",
+  "background",
+  "shape",
+  "number_label",
+  "writing_lines",
+  "tracing_letters",
+  "worksheet_grid",
+  "answer_area",
+  "matching_activity",
+  "qa_block",
+  "vocabulary_list"
+];
+var TEXT_BEARING_ELEMENT_TYPES = /* @__PURE__ */ new Set([
+  "text",
+  "heading",
+  "instruction",
+  "caption",
+  "page_number",
+  "number_label",
+  "qa_block",
+  "vocabulary_list",
+  "tracing_letters",
+  "matching_activity"
+]);
+var designerElementTypeSchema = z4.enum(DESIGNER_ELEMENT_TYPES);
+var pageElementStyleSchema = z4.object({
+  fontFamily: z4.string().max(120).optional(),
+  fontSize: z4.number().min(4).max(200).optional(),
+  fontWeight: z4.union([z4.string().max(20), z4.number().min(100).max(900)]).optional(),
+  fontStyle: z4.enum(["normal", "italic"]).optional(),
+  color: z4.string().max(40).optional(),
+  backgroundColor: z4.string().max(40).optional(),
+  textAlign: z4.enum(["left", "center", "right", "justify"]).optional(),
+  lineHeight: z4.number().min(0.8).max(4).optional(),
+  letterSpacing: z4.number().min(-4).max(30).optional(),
+  paragraphSpacing: z4.number().min(0).max(80).optional(),
+  padding: z4.number().min(0).max(120).optional(),
+  borderColor: z4.string().max(40).optional(),
+  borderWidth: z4.number().min(0).max(24).optional(),
+  borderStyle: z4.enum(["none", "solid", "dashed", "dotted"]).optional(),
+  borderRadius: z4.number().min(0).max(200).optional(),
+  opacity: z4.number().min(0).max(1).optional(),
+  objectFit: z4.enum(["contain", "cover", "fill"]).optional(),
+  shapeKind: z4.enum(["rectangle", "rounded_rect", "ellipse", "line", "star", "badge"]).optional(),
+  cropX: z4.number().min(0).max(100).optional(),
+  cropY: z4.number().min(0).max(100).optional(),
+  cropScale: z4.number().min(1).max(3).optional(),
+  lineColor: z4.string().max(40).optional(),
+  strokeDasharray: z4.string().max(40).optional()
+}).passthrough();
+var pageElementInputSchema = z4.object({
+  id: z4.string().uuid().optional(),
+  element_type: designerElementTypeSchema,
+  name: z4.string().trim().max(120).optional().default(""),
+  z_index: z4.number().int().min(-1e3).max(1e4).default(0),
+  x: z4.number().finite().min(-5e3).max(5e3),
+  y: z4.number().finite().min(-5e3).max(5e3),
+  width: z4.number().finite().min(4).max(5e3),
+  height: z4.number().finite().min(4).max(5e3),
+  rotation: z4.number().finite().min(-360).max(360).default(0),
+  content: z4.record(z4.string(), z4.unknown()).default({}),
+  style: pageElementStyleSchema.default({}),
+  locked: z4.boolean().default(false),
+  visible: z4.boolean().default(true),
+  group_id: z4.string().trim().max(120).nullable().optional(),
+  illustration_id: z4.string().uuid().nullable().optional(),
+  provenance: z4.enum(["human_created", "human_edited", "ai_assisted", "ai_generated"]).default("human_created")
+}).strict();
+var pageCreateSchema = z4.object({
+  title: z4.string().trim().min(1, "Page title is required").max(200),
+  section_title: z4.string().trim().max(160).optional().default(""),
+  page_type: z4.string().trim().min(1).max(60).optional().default("activity"),
+  difficulty_level: z4.string().trim().max(60).optional().default("beginner"),
+  learning_objective: z4.string().trim().max(600).optional().default(""),
+  template_id: z4.string().uuid().nullable().optional(),
+  notes: z4.string().trim().max(2e3).optional().default(""),
+  background_spec: z4.record(z4.string(), z4.unknown()).optional().default({ backgroundColor: "#ffffff" }),
+  elements: z4.array(pageElementInputSchema).max(200).optional().default([]),
+  page_width_pt: z4.number().positive().max(3e3).optional().nullable(),
+  page_height_pt: z4.number().positive().max(3e3).optional().nullable(),
+  bleed_enabled: z4.boolean().optional().nullable()
+}).strict();
+var pageSaveLayoutSchema = z4.object({
+  expected_revision: z4.number().int().min(1).nullable().optional(),
+  page_patch: z4.object({
+    title: z4.string().trim().min(1).max(200).optional(),
+    section_title: z4.string().trim().max(160).optional(),
+    page_type: z4.string().trim().min(1).max(60).optional(),
+    difficulty_level: z4.string().trim().max(60).optional(),
+    learning_objective: z4.string().trim().max(600).optional(),
+    notes: z4.string().trim().max(2e3).optional(),
+    approval_status: z4.enum(["draft", "in_review", "approved", "rejected"]).optional(),
+    background_spec: z4.record(z4.string(), z4.unknown()).optional(),
+    page_width_pt: z4.number().positive().max(3e3).nullable().optional(),
+    page_height_pt: z4.number().positive().max(3e3).nullable().optional(),
+    bleed_enabled: z4.boolean().nullable().optional(),
+    validation_report: z4.record(z4.string(), z4.unknown()).optional()
+  }).strict().optional().default({}),
+  elements: z4.array(pageElementInputSchema).max(200)
+}).strict();
+var pageReorderSchema = z4.object({
+  page_ids: z4.array(z4.string().uuid()).min(1).max(1e3)
+}).strict();
+var pageBulkActionSchema = z4.object({
+  action: z4.enum(["delete", "duplicate", "set_status"]),
+  page_ids: z4.array(z4.string().uuid()).min(1).max(200),
+  approval_status: z4.enum(["draft", "in_review", "approved", "rejected"]).optional()
+}).strict();
+var pageVersionCreateSchema = z4.object({
+  label: z4.string().trim().min(1, "Version label is required").max(140),
+  summary: z4.string().trim().max(800).optional().default(""),
+  version_kind: z4.enum(["manual", "auto_checkpoint", "auto_recovery", "restored"]).optional().default("manual")
+}).strict();
+var customTemplateCreateSchema = z4.object({
+  name: z4.string().trim().min(1, "Template name is required").max(120),
+  description: z4.string().trim().max(500).optional().default(""),
+  category: z4.enum([
+    "workbook",
+    "tracing_handwriting",
+    "activity_book",
+    "coloring_book",
+    "storybook",
+    "alphabet_numbers",
+    "preschool_learning",
+    "other"
+  ]).optional().default("workbook"),
+  page_type: z4.string().trim().min(1).max(60).optional().default("custom"),
+  trim_size: z4.string().trim().min(1).max(40).default("8.5x11"),
+  layout_schema: z4.object({
+    background_spec: z4.record(z4.string(), z4.unknown()).optional(),
+    elements: z4.array(pageElementInputSchema).max(200)
+  })
+}).strict();
+function inToPt(inches) {
+  return roundPt(inches * PT_PER_INCH);
+}
+function ptToIn(pt) {
+  return Math.round(pt / PT_PER_INCH * 1e3) / 1e3;
+}
+function roundPt(value) {
+  return Math.round(value * 100) / 100;
+}
+function getPageGeometryPt(spec, pageNumber = 1, bleedOverride) {
+  const effectiveBleed = typeof bleedOverride === "boolean" ? bleedOverride ? "bleed" : "no_bleed" : spec.bleed_config;
+  const kdp = evaluateKdpSpecs({ ...spec, bleed_config: effectiveBleed });
+  const trimWIn = kdp.trim?.widthIn ?? 8.5;
+  const trimHIn = kdp.trim?.heightIn ?? 11;
+  const bleedIn = effectiveBleed === "bleed" ? KDP_CONSTANTS.paperbackBleedIn : 0;
+  const insideIn = Math.max(0.375, kdp.insideMarginIn || 0.375);
+  const outsideIn = Math.max(0.25, kdp.outsideMarginIn || 0.25);
+  const topBottomIn = Math.max(0.25, kdp.topBottomMarginIn || 0.25);
+  const isOddPage = Math.max(1, pageNumber) % 2 === 1;
+  const leftMarginPt = inToPt(isOddPage ? insideIn : outsideIn);
+  const rightMarginPt = inToPt(isOddPage ? outsideIn : insideIn);
+  const topMarginPt = inToPt(topBottomIn);
+  const bottomMarginPt = inToPt(topBottomIn);
+  const trimWidthPt = inToPt(trimWIn);
+  const trimHeightPt = inToPt(trimHIn);
+  const bleedPt = inToPt(bleedIn);
+  return {
+    trimWidthIn: trimWIn,
+    trimHeightIn: trimHIn,
+    trimWidthPt,
+    trimHeightPt,
+    bleedIn,
+    bleedPt,
+    pdfWidthPt: roundPt(trimWidthPt + bleedPt * 2),
+    pdfHeightPt: roundPt(trimHeightPt + bleedPt * 2),
+    insideMarginIn: insideIn,
+    outsideMarginIn: outsideIn,
+    topBottomMarginIn: topBottomIn,
+    leftMarginPt,
+    rightMarginPt,
+    topMarginPt,
+    bottomMarginPt,
+    isOddPage,
+    safeRectPt: {
+      x: leftMarginPt,
+      y: topMarginPt,
+      width: Math.max(36, roundPt(trimWidthPt - leftMarginPt - rightMarginPt)),
+      height: Math.max(36, roundPt(trimHeightPt - topMarginPt - bottomMarginPt))
+    }
+  };
+}
+function extractElementPlainText(el) {
+  const c = el.content ?? {};
+  if (typeof c.text === "string" && c.text.trim()) return c.text;
+  if (typeof c.label === "string" && c.label.trim() && !Array.isArray(c.items)) return c.label;
+  if (el.element_type === "qa_block" && Array.isArray(c.qa_items)) {
+    return c.qa_items.map((item) => `Q: ${item.q ?? ""}
+A: ${item.a ?? ""}`).join("\n\n");
+  }
+  if (el.element_type === "matching_activity") {
+    const left = Array.isArray(c.left_items) ? c.left_items : [];
+    const right = Array.isArray(c.right_items) ? c.right_items : [];
+    return [...left, ...right].join("\n");
+  }
+  if (el.element_type === "vocabulary_list" && Array.isArray(c.entries)) {
+    return c.entries.map((item) => `${item.word ?? ""}: ${item.definition ?? ""}`).join("\n");
+  }
+  if (Array.isArray(c.items)) {
+    return c.items.map(String).join("\n");
+  }
+  return "";
+}
+function detectTextOverflow(el) {
+  const text = extractElementPlainText(el);
+  if (!text || !TEXT_BEARING_ELEMENT_TYPES.has(el.element_type)) {
+    return {
+      overflows: false,
+      estimatedLines: 0,
+      maxVisibleLines: 999,
+      estimatedHeightPt: 0,
+      availableHeightPt: el.height
+    };
+  }
+  const style = el.style ?? {};
+  const fontSize = Math.max(6, Number(style.fontSize ?? (el.element_type === "heading" ? 22 : 12)));
+  const lineHeight = Math.max(0.9, Number(style.lineHeight ?? 1.35));
+  const letterSpacing = Number(style.letterSpacing ?? 0);
+  const paragraphSpacing = Number(style.paragraphSpacing ?? 4);
+  const padding = Number(style.padding ?? 4);
+  const borderWidth = Number(style.borderWidth ?? 0);
+  const availW = Math.max(12, el.width - (padding + borderWidth) * 2);
+  const availH = Math.max(8, el.height - (padding + borderWidth) * 2);
+  const avgCharW = Math.max(2, fontSize * 0.53 + letterSpacing);
+  const charsPerLine = Math.max(1, Math.floor(availW / avgCharW));
+  const paragraphs = text.split(/\r?\n/);
+  let estimatedLines = 0;
+  for (const para of paragraphs) {
+    if (para.trim().length === 0) {
+      estimatedLines += 1;
+      continue;
+    }
+    const words = para.split(/\s+/);
+    let lineLen = 0;
+    let paraLines = 1;
+    for (const word of words) {
+      if (lineLen === 0) {
+        if (word.length > charsPerLine) {
+          paraLines += Math.ceil(word.length / charsPerLine) - 1;
+          lineLen = word.length % charsPerLine || charsPerLine;
+        } else {
+          lineLen = word.length;
+        }
+      } else if (lineLen + 1 + word.length <= charsPerLine) {
+        lineLen += 1 + word.length;
+      } else {
+        paraLines += 1;
+        if (word.length > charsPerLine) {
+          paraLines += Math.ceil(word.length / charsPerLine) - 1;
+          lineLen = word.length % charsPerLine || charsPerLine;
+        } else {
+          lineLen = word.length;
+        }
+      }
+    }
+    estimatedLines += paraLines;
+  }
+  const lineBoxH = fontSize * lineHeight;
+  const estimatedHeightPt = roundPt(
+    estimatedLines * lineBoxH + Math.max(0, paragraphs.length - 1) * paragraphSpacing
+  );
+  const maxVisibleLines = Math.max(0, Math.floor(availH / lineBoxH));
+  return {
+    overflows: estimatedHeightPt > availH + 2,
+    estimatedLines,
+    maxVisibleLines,
+    estimatedHeightPt,
+    availableHeightPt: roundPt(availH)
+  };
+}
+function validatePageLayout(input) {
+  const kdp = evaluateKdpSpecs(input.spec);
+  const geom = getPageGeometryPt(input.spec, input.pageNumber, input.bleedOverride);
+  const issues = [];
+  for (const err of kdp.errors) {
+    issues.push({
+      id: `kdp_${err.id}`,
+      severity: "error",
+      category: "kdp_spec",
+      label: `Book spec: ${err.label}`,
+      message: err.message
+    });
+  }
+  if (typeof input.storedWidthPt === "number" && typeof input.storedHeightPt === "number" && (Math.abs(input.storedWidthPt - geom.trimWidthPt) > 2 || Math.abs(input.storedHeightPt - geom.trimHeightPt) > 2)) {
+    issues.push({
+      id: "page_dim_mismatch",
+      severity: "warning",
+      category: "page_dimensions",
+      label: "Page dimensions differ from book trim size",
+      message: `Saved page dimensions (${ptToIn(input.storedWidthPt)}" \xD7 ${ptToIn(input.storedHeightPt)}") differ from current book trim (${geom.trimWidthIn}" \xD7 ${geom.trimHeightIn}").`
+    });
+  }
+  const minX = -geom.bleedPt;
+  const minY = -geom.bleedPt;
+  const maxX = geom.trimWidthPt + geom.bleedPt;
+  const maxY = geom.trimHeightPt + geom.bleedPt;
+  const safeLeft = geom.safeRectPt.x;
+  const safeRight = geom.safeRectPt.x + geom.safeRectPt.width;
+  const safeTop = geom.safeRectPt.y;
+  const safeBottom = geom.safeRectPt.y + geom.safeRectPt.height;
+  for (const el of input.elements) {
+    if (!el.visible) continue;
+    const isFullBleedDecor = el.element_type === "background" || el.element_type === "image" && (el.content?.placement_mode === "full_page" || el.content?.placement_mode === "background");
+    const labelName = el.name || el.element_type.replace(/_/g, " ");
+    const outsideTol = 1.5;
+    if (el.x < minX - outsideTol || el.y < minY - outsideTol || el.x + el.width > maxX + outsideTol || el.y + el.height > maxY + outsideTol) {
+      issues.push({
+        id: `outside_${el.id}`,
+        elementId: el.id,
+        severity: "error",
+        category: "printable_area",
+        label: `Outside printable area: ${labelName}`,
+        message: `"${labelName}" extends beyond the ${geom.bleedIn > 0 ? "bleed" : "trim"} boundary and may be clipped by KDP print trimming.`
+      });
+    }
+    if (!isFullBleedDecor && el.element_type !== "background") {
+      const isText = TEXT_BEARING_ELEMENT_TYPES.has(el.element_type);
+      const crossesGutter = geom.isOddPage ? el.x < safeLeft - 1 : el.x + el.width > safeRight + 1;
+      const crossesOuter = geom.isOddPage ? el.x + el.width > safeRight + 1 : el.x < safeLeft - 1;
+      const crossesTopBottom = el.y < safeTop - 1 || el.y + el.height > safeBottom + 1;
+      if (crossesGutter) {
+        issues.push({
+          id: `gutter_${el.id}`,
+          elementId: el.id,
+          severity: isText ? "error" : "warning",
+          category: "gutter",
+          label: `Insufficient gutter clearance: ${labelName}`,
+          message: `"${labelName}" enters the ${geom.insideMarginIn}" ${geom.isOddPage ? "left" : "right"} gutter margin for page ${input.pageNumber}.`
+        });
+      } else if (crossesOuter || crossesTopBottom) {
+        issues.push({
+          id: `margin_${el.id}`,
+          elementId: el.id,
+          severity: isText ? "warning" : "warning",
+          category: "safe_margin",
+          label: `Crosses safe margin: ${labelName}`,
+          message: `"${labelName}" crosses the safe print margin (${geom.outsideMarginIn}" outside / ${geom.topBottomMarginIn}" top-bottom).`
+        });
+      }
+    }
+    const overflow = detectTextOverflow(el);
+    if (overflow.overflows) {
+      issues.push({
+        id: `overflow_${el.id}`,
+        elementId: el.id,
+        severity: "error",
+        category: "text_overflow",
+        label: `Text overflow risk: ${labelName}`,
+        message: `Estimated text height (${overflow.estimatedHeightPt} pt, ~${overflow.estimatedLines} lines) exceeds box height (${overflow.availableHeightPt} pt). Enlarge the box or shorten text.`
+      });
+    }
+    if (el.element_type === "image") {
+      const natW = Number(el.content?.natural_width_px ?? 0);
+      const natH = Number(el.content?.natural_height_px ?? 0);
+      const wIn = Math.max(0.1, el.width / PT_PER_INCH);
+      const hIn = Math.max(0.1, el.height / PT_PER_INCH);
+      if (natW > 0 && natH > 0) {
+        const effDpi = Math.round(Math.min(natW / wIn, natH / hIn));
+        if (effDpi < KDP_CONSTANTS.minDpi) {
+          issues.push({
+            id: `dpi_${el.id}`,
+            elementId: el.id,
+            severity: effDpi < 150 ? "error" : "warning",
+            category: "image_resolution",
+            label: `Image resolution ~${effDpi} DPI: ${labelName}`,
+            message: `${natW}\xD7${natH} px placed at ${wIn.toFixed(2)}"\xD7${hIn.toFixed(2)}" yields ~${effDpi} DPI. KDP recommends ${KDP_CONSTANTS.minDpi} DPI for print.`
+          });
+        }
+      }
+    }
+  }
+  const errorCount = issues.filter((i) => i.severity === "error").length;
+  const warningCount = issues.filter((i) => i.severity === "warning").length;
+  const passedCount = errorCount === 0 && warningCount === 0 ? 1 : 0;
+  if (issues.length === 0) {
+    issues.push({
+      id: "layout_ok",
+      severity: "pass",
+      category: "kdp_spec",
+      label: "All checked KDP layout boundaries passed",
+      message: `No clipping, overflow, margin, or resolution issues detected under ${KDP_RULESET_METADATA.version}.`
+    });
+  }
+  return {
+    rulesetVersion: KDP_RULESET_METADATA.version,
+    verifiedDate: KDP_RULESET_METADATA.verifiedDate,
+    sourceUrls: KDP_RULESET_METADATA.sourceUrls,
+    disclaimer: "Internal KDP validation helps catch layout issues early, but it does NOT replace the official Amazon KDP Print Previewer before publishing.",
+    status: errorCount > 0 ? "error" : warningCount > 0 ? "warning" : "pass",
+    errorCount,
+    warningCount,
+    passedCount,
+    issues,
+    checkedAt: (/* @__PURE__ */ new Date()).toISOString()
   };
 }
 
@@ -2677,7 +3398,7 @@ async function runIllustrationGeneration(input) {
 }
 
 // server/app.ts
-var planPageIdParamSchema = z4.string().trim().min(1).max(120);
+var planPageIdParamSchema = z5.string().trim().min(1).max(120);
 function isAllowedOrigin(origin, host, appUrl) {
   if (!origin) return true;
   try {
@@ -5003,6 +5724,631 @@ function createApiApp(deps = {}) {
       provider: getImageProviderDescriptor(),
       history: imageHistory
     });
+  });
+  function extractKdpSpec(book) {
+    return {
+      book_format: book.book_format ?? "paperback",
+      interior_type: book.interior_type ?? "black_and_white",
+      paper_type: book.paper_type ?? "white",
+      ink_type: book.ink_type ?? "black",
+      trim_size: book.trim_size ?? "8.5x11",
+      target_page_count: Number(book.target_page_count ?? 80),
+      bleed_config: book.bleed_config === "bleed" ? "bleed" : "no_bleed"
+    };
+  }
+  async function renumberRemainingPages(client, bookId, userId) {
+    const { data: rows } = await client.from("book_pages").select("id, page_number").eq("book_id", bookId).eq("user_id", userId).order("page_number", { ascending: true });
+    if (!Array.isArray(rows) || rows.length === 0) return;
+    for (let i = 0; i < rows.length; i += 1) {
+      await client.from("book_pages").update({ page_number: 1e5 + i + 1 }).eq("id", rows[i].id).eq("book_id", bookId).eq("user_id", userId);
+    }
+    for (let i = 0; i < rows.length; i += 1) {
+      await client.from("book_pages").update({ page_number: i + 1 }).eq("id", rows[i].id).eq("book_id", bookId).eq("user_id", userId);
+    }
+  }
+  app.get("/api/books/:id/designer/overview", auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: "invalid_id", message: "Invalid book ID." });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { data: book } = await client.from("books").select("*").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+    if (!book) {
+      res.status(404).json({ error: "not_found", message: "Book not found or access denied." });
+      return;
+    }
+    const [{ data: pages }, { data: allElements }, { data: illustrations }, { data: templates }] = await Promise.all([
+      client.from("book_pages").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).order("page_number", { ascending: true }),
+      client.from("page_elements").select("id, page_id, element_type, z_index, x, y, width, height, rotation, content, style, locked, visible, group_id, name, illustration_id, provenance").eq("book_id", idParsed.data).eq("user_id", req.user.id).order("z_index", { ascending: true }),
+      client.from("illustrations").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).order("created_at", { ascending: false }),
+      client.from("templates").select("*").order("created_at", { ascending: false })
+    ]);
+    const enrichedIllustrations = await attachSignedUrls(
+      client,
+      Array.isArray(illustrations) ? illustrations : []
+    );
+    const elementsByPage = {};
+    for (const el of Array.isArray(allElements) ? allElements : []) {
+      const pid = el.page_id;
+      if (!elementsByPage[pid]) elementsByPage[pid] = [];
+      elementsByPage[pid].push(el);
+    }
+    res.json({
+      book,
+      pages: pages ?? [],
+      elementsByPage,
+      illustrations: enrichedIllustrations,
+      templates: templates ?? [],
+      geometry: getPageGeometryPt(extractKdpSpec(book), 1)
+    });
+  });
+  app.get("/api/books/:id/pages", auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { data: book } = await client.from("books").select("id").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+    if (!book) {
+      res.status(404).json({ error: "not_found", message: "Book not found or access denied." });
+      return;
+    }
+    const { data, error } = await client.from("book_pages").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).order("page_number", { ascending: true });
+    if (error) {
+      res.status(500).json({ error: "query_failed" });
+      return;
+    }
+    res.json({ pages: data ?? [] });
+  });
+  app.post("/api/books/:id/pages", writeLimiter, auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const parsed = pageCreateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "validation_failed", issues: parsed.error.flatten().fieldErrors });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { data: book } = await client.from("books").select("*").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+    if (!book) {
+      res.status(404).json({ error: "not_found", message: "Book not found or access denied." });
+      return;
+    }
+    const illIds = Array.from(
+      new Set(
+        parsed.data.elements.map((e) => e.illustration_id).filter((v) => typeof v === "string" && v.length > 0)
+      )
+    );
+    if (illIds.length > 0) {
+      for (const illId of illIds) {
+        const { data: ownedIll } = await client.from("illustrations").select("id").eq("id", illId).eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+        if (!ownedIll) {
+          res.status(404).json({
+            error: "illustration_not_found",
+            message: "Referenced illustration does not belong to this book."
+          });
+          return;
+        }
+      }
+    }
+    const { data: lastPages } = await client.from("book_pages").select("page_number").eq("book_id", idParsed.data).eq("user_id", req.user.id).order("page_number", { ascending: false }).limit(1);
+    const nextNum = Array.isArray(lastPages) && lastPages[0] ? Number(lastPages[0].page_number) + 1 : 1;
+    const geom = getPageGeometryPt(extractKdpSpec(book), nextNum, parsed.data.bleed_enabled);
+    const { data: page, error: pageErr } = await client.from("book_pages").insert({
+      book_id: idParsed.data,
+      user_id: req.user.id,
+      template_id: parsed.data.template_id ?? null,
+      page_number: nextNum,
+      title: parsed.data.title,
+      section_title: parsed.data.section_title,
+      page_type: parsed.data.page_type,
+      difficulty_level: parsed.data.difficulty_level,
+      learning_objective: parsed.data.learning_objective,
+      notes: parsed.data.notes,
+      background_spec: parsed.data.background_spec,
+      page_width_pt: parsed.data.page_width_pt ?? geom.trimWidthPt,
+      page_height_pt: parsed.data.page_height_pt ?? geom.trimHeightPt,
+      bleed_enabled: parsed.data.bleed_enabled ?? book.bleed_config === "bleed",
+      revision_number: 1,
+      approval_status: "draft",
+      provenance: "human_created"
+    }).select("*").single();
+    if (pageErr || !page) {
+      res.status(500).json({ error: "create_failed", message: "Could not create page." });
+      return;
+    }
+    const insertedElements = [];
+    for (let i = 0; i < parsed.data.elements.length; i += 1) {
+      const el = parsed.data.elements[i];
+      const { data: savedEl } = await client.from("page_elements").insert({
+        id: el.id ?? crypto2.randomUUID(),
+        page_id: page.id,
+        book_id: idParsed.data,
+        user_id: req.user.id,
+        element_type: el.element_type,
+        name: el.name ?? "",
+        z_index: el.z_index ?? i,
+        x: el.x,
+        y: el.y,
+        width: el.width,
+        height: el.height,
+        rotation: el.rotation ?? 0,
+        content: el.content ?? {},
+        style: el.style ?? {},
+        locked: Boolean(el.locked),
+        visible: el.visible !== false,
+        group_id: el.group_id ?? null,
+        illustration_id: el.illustration_id ?? null,
+        provenance: el.provenance ?? "human_created"
+      }).select("*").single();
+      if (savedEl) insertedElements.push(savedEl);
+    }
+    res.status(201).json({ page, elements: insertedElements });
+  });
+  app.post("/api/books/:id/pages/reorder", writeLimiter, auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const parsed = pageReorderSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "validation_failed", issues: parsed.error.flatten().fieldErrors });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const uniqueIds = new Set(parsed.data.page_ids);
+    if (uniqueIds.size !== parsed.data.page_ids.length) {
+      res.status(400).json({ error: "duplicate_page_ids", message: "Page reorder list contains duplicates." });
+      return;
+    }
+    const { data, error } = await client.rpc("reorder_book_pages", {
+      p_book_id: idParsed.data,
+      p_page_ids: parsed.data.page_ids
+    });
+    if (error || !data) {
+      res.status(400).json({ error: "reorder_failed", message: error?.message || "Could not reorder pages." });
+      return;
+    }
+    res.json(data);
+  });
+  app.post("/api/books/:id/pages/bulk", writeLimiter, auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const parsed = pageBulkActionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "validation_failed", issues: parsed.error.flatten().fieldErrors });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { data: book } = await client.from("books").select("id").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+    if (!book) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    if (parsed.data.action === "set_status") {
+      if (!parsed.data.approval_status) {
+        res.status(400).json({ error: "missing_status", message: "approval_status is required." });
+        return;
+      }
+      for (const pid of parsed.data.page_ids) {
+        await client.from("book_pages").update({ approval_status: parsed.data.approval_status }).eq("id", pid).eq("book_id", idParsed.data).eq("user_id", req.user.id);
+      }
+      res.json({ ok: true, count: parsed.data.page_ids.length });
+      return;
+    }
+    if (parsed.data.action === "duplicate") {
+      const created = [];
+      for (const pid of parsed.data.page_ids) {
+        const { data } = await client.rpc("duplicate_book_page", {
+          p_book_id: idParsed.data,
+          p_page_id: pid
+        });
+        if (data) created.push(data);
+      }
+      res.json({ ok: true, duplicated: created });
+      return;
+    }
+    for (const pid of parsed.data.page_ids) {
+      await client.from("book_pages").delete().eq("id", pid).eq("book_id", idParsed.data).eq("user_id", req.user.id);
+    }
+    await renumberRemainingPages(client, idParsed.data, req.user.id);
+    res.json({ ok: true, deletedCount: parsed.data.page_ids.length });
+  });
+  app.get("/api/books/:id/pages/:pageId", auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    const pageParsed = uuidParamSchema.safeParse(req.params.pageId);
+    if (!idParsed.success || !pageParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const [{ data: book }, { data: page }, { data: elements }] = await Promise.all([
+      client.from("books").select("*").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle(),
+      client.from("book_pages").select("*").eq("id", pageParsed.data).eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle(),
+      client.from("page_elements").select("*").eq("page_id", pageParsed.data).eq("book_id", idParsed.data).eq("user_id", req.user.id).order("z_index", { ascending: true })
+    ]);
+    if (!book || !page) {
+      res.status(404).json({ error: "not_found", message: "Page not found or access denied." });
+      return;
+    }
+    const validationReport = validatePageLayout({
+      spec: extractKdpSpec(book),
+      pageNumber: Number(page.page_number ?? 1),
+      bleedOverride: page.bleed_enabled,
+      storedWidthPt: typeof page.page_width_pt === "number" ? page.page_width_pt : null,
+      storedHeightPt: typeof page.page_height_pt === "number" ? page.page_height_pt : null,
+      elements: Array.isArray(elements) ? elements : []
+    });
+    res.json({ page, elements: elements ?? [], validationReport });
+  });
+  app.put(
+    "/api/books/:id/pages/:pageId/layout",
+    writeLimiter,
+    auth,
+    async (req, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const pageParsed = uuidParamSchema.safeParse(req.params.pageId);
+      if (!idParsed.success || !pageParsed.success) {
+        res.status(400).json({ error: "invalid_id" });
+        return;
+      }
+      const parsed = pageSaveLayoutSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: "validation_failed",
+          message: "Page layout payload failed validation.",
+          issues: parsed.error.flatten().fieldErrors
+        });
+        return;
+      }
+      const client = getClient(req.accessToken);
+      if (!client) {
+        res.status(503).json({ error: "supabase_not_configured" });
+        return;
+      }
+      const [{ data: book }, { data: existingPage }] = await Promise.all([
+        client.from("books").select("*").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle(),
+        client.from("book_pages").select("*").eq("id", pageParsed.data).eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle()
+      ]);
+      if (!book || !existingPage) {
+        res.status(404).json({ error: "not_found", message: "Page not found or access denied." });
+        return;
+      }
+      const illIds = Array.from(
+        new Set(
+          parsed.data.elements.map((e) => e.illustration_id).filter((v) => typeof v === "string" && v.length > 0)
+        )
+      );
+      for (const illId of illIds) {
+        const { data: ownedIll } = await client.from("illustrations").select("id").eq("id", illId).eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+        if (!ownedIll) {
+          res.status(404).json({
+            error: "illustration_not_found",
+            message: "Cannot reference an illustration from another book or user."
+          });
+          return;
+        }
+      }
+      const normalizedEls = parsed.data.elements.map((el, idx) => ({
+        ...el,
+        id: el.id ?? crypto2.randomUUID(),
+        z_index: Number.isInteger(el.z_index) ? el.z_index : idx
+      }));
+      const geom = getPageGeometryPt(
+        extractKdpSpec(book),
+        Number(existingPage.page_number ?? 1),
+        parsed.data.page_patch.bleed_enabled ?? existingPage.bleed_enabled
+      );
+      const validationReport = validatePageLayout({
+        spec: extractKdpSpec(book),
+        pageNumber: Number(existingPage.page_number ?? 1),
+        bleedOverride: parsed.data.page_patch.bleed_enabled ?? existingPage.bleed_enabled,
+        storedWidthPt: parsed.data.page_patch.page_width_pt ?? geom.trimWidthPt,
+        storedHeightPt: parsed.data.page_patch.page_height_pt ?? geom.trimHeightPt,
+        elements: normalizedEls
+      });
+      const patchToSave = {
+        ...parsed.data.page_patch,
+        page_width_pt: parsed.data.page_patch.page_width_pt ?? geom.trimWidthPt,
+        page_height_pt: parsed.data.page_patch.page_height_pt ?? geom.trimHeightPt,
+        validation_report: validationReport
+      };
+      const { data: saved, error: rpcErr } = await client.rpc("save_page_layout", {
+        p_book_id: idParsed.data,
+        p_page_id: pageParsed.data,
+        p_expected_revision: parsed.data.expected_revision ?? null,
+        p_page_patch: patchToSave,
+        p_elements: normalizedEls
+      });
+      if (rpcErr) {
+        const msg = rpcErr.message || "";
+        if (rpcErr.code === "40001" || /revision conflict/i.test(msg)) {
+          const [{ data: latestPage }, { data: latestEls }] = await Promise.all([
+            client.from("book_pages").select("*").eq("id", pageParsed.data).eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle(),
+            client.from("page_elements").select("*").eq("page_id", pageParsed.data).eq("book_id", idParsed.data).eq("user_id", req.user.id).order("z_index", { ascending: true })
+          ]);
+          res.status(409).json({
+            error: "revision_conflict",
+            message: "This page was modified in another tab or session. Reload the latest version or choose to keep your edits as a new version.",
+            currentPage: latestPage ?? null,
+            currentElements: latestEls ?? []
+          });
+          return;
+        }
+        res.status(500).json({ error: "save_failed", message: msg || "Could not save page layout." });
+        return;
+      }
+      res.json({
+        ...saved,
+        validationReport
+      });
+    }
+  );
+  app.post(
+    "/api/books/:id/pages/:pageId/duplicate",
+    writeLimiter,
+    auth,
+    async (req, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const pageParsed = uuidParamSchema.safeParse(req.params.pageId);
+      if (!idParsed.success || !pageParsed.success) {
+        res.status(400).json({ error: "invalid_id" });
+        return;
+      }
+      const client = getClient(req.accessToken);
+      if (!client) {
+        res.status(503).json({ error: "supabase_not_configured" });
+        return;
+      }
+      const { data, error } = await client.rpc("duplicate_book_page", {
+        p_book_id: idParsed.data,
+        p_page_id: pageParsed.data
+      });
+      if (error || !data) {
+        res.status(404).json({ error: "duplicate_failed", message: error?.message || "Page not found." });
+        return;
+      }
+      res.status(201).json(data);
+    }
+  );
+  app.delete(
+    "/api/books/:id/pages/:pageId",
+    writeLimiter,
+    auth,
+    async (req, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const pageParsed = uuidParamSchema.safeParse(req.params.pageId);
+      if (!idParsed.success || !pageParsed.success) {
+        res.status(400).json({ error: "invalid_id" });
+        return;
+      }
+      const client = getClient(req.accessToken);
+      if (!client) {
+        res.status(503).json({ error: "supabase_not_configured" });
+        return;
+      }
+      const { data: existing } = await client.from("book_pages").select("id").eq("id", pageParsed.data).eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+      if (!existing) {
+        res.status(404).json({ error: "not_found" });
+        return;
+      }
+      const { error } = await client.from("book_pages").delete().eq("id", pageParsed.data).eq("book_id", idParsed.data).eq("user_id", req.user.id);
+      if (error) {
+        res.status(500).json({ error: "delete_failed" });
+        return;
+      }
+      await renumberRemainingPages(client, idParsed.data, req.user.id);
+      res.json({ ok: true });
+    }
+  );
+  app.post(
+    "/api/books/:id/pages/:pageId/validate",
+    auth,
+    async (req, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const pageParsed = uuidParamSchema.safeParse(req.params.pageId);
+      if (!idParsed.success || !pageParsed.success) {
+        res.status(400).json({ error: "invalid_id" });
+        return;
+      }
+      const client = getClient(req.accessToken);
+      if (!client) {
+        res.status(503).json({ error: "supabase_not_configured" });
+        return;
+      }
+      const [{ data: book }, { data: page }, { data: elements }] = await Promise.all([
+        client.from("books").select("*").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle(),
+        client.from("book_pages").select("*").eq("id", pageParsed.data).eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle(),
+        client.from("page_elements").select("*").eq("page_id", pageParsed.data).eq("book_id", idParsed.data).eq("user_id", req.user.id)
+      ]);
+      if (!book || !page) {
+        res.status(404).json({ error: "not_found" });
+        return;
+      }
+      const report = validatePageLayout({
+        spec: extractKdpSpec(book),
+        pageNumber: Number(page.page_number ?? 1),
+        bleedOverride: page.bleed_enabled,
+        storedWidthPt: typeof page.page_width_pt === "number" ? page.page_width_pt : null,
+        storedHeightPt: typeof page.page_height_pt === "number" ? page.page_height_pt : null,
+        elements: Array.isArray(elements) ? elements : []
+      });
+      res.json({ validationReport: report });
+    }
+  );
+  app.get("/api/books/:id/pages/:pageId/versions", auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    const pageParsed = uuidParamSchema.safeParse(req.params.pageId);
+    if (!idParsed.success || !pageParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { data, error } = await client.from("page_versions").select("*").eq("page_id", pageParsed.data).eq("book_id", idParsed.data).eq("user_id", req.user.id).order("version_number", { ascending: false });
+    if (error) {
+      res.status(500).json({ error: "query_failed" });
+      return;
+    }
+    res.json({ versions: data ?? [] });
+  });
+  app.post(
+    "/api/books/:id/pages/:pageId/versions",
+    writeLimiter,
+    auth,
+    async (req, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const pageParsed = uuidParamSchema.safeParse(req.params.pageId);
+      if (!idParsed.success || !pageParsed.success) {
+        res.status(400).json({ error: "invalid_id" });
+        return;
+      }
+      const parsed = pageVersionCreateSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: "validation_failed", issues: parsed.error.flatten().fieldErrors });
+        return;
+      }
+      const client = getClient(req.accessToken);
+      if (!client) {
+        res.status(503).json({ error: "supabase_not_configured" });
+        return;
+      }
+      const { data, error } = await client.rpc("create_page_version", {
+        p_book_id: idParsed.data,
+        p_page_id: pageParsed.data,
+        p_label: parsed.data.label,
+        p_summary: parsed.data.summary,
+        p_version_kind: parsed.data.version_kind
+      });
+      if (error || !data) {
+        res.status(404).json({ error: "version_create_failed", message: error?.message || "Page not found." });
+        return;
+      }
+      res.status(201).json({ version: data });
+    }
+  );
+  app.post(
+    "/api/books/:id/pages/:pageId/versions/:versionId/restore",
+    writeLimiter,
+    auth,
+    async (req, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const pageParsed = uuidParamSchema.safeParse(req.params.pageId);
+      const verParsed = uuidParamSchema.safeParse(req.params.versionId);
+      if (!idParsed.success || !pageParsed.success || !verParsed.success) {
+        res.status(400).json({ error: "invalid_id" });
+        return;
+      }
+      const client = getClient(req.accessToken);
+      if (!client) {
+        res.status(503).json({ error: "supabase_not_configured" });
+        return;
+      }
+      const { data, error } = await client.rpc("restore_page_version", {
+        p_book_id: idParsed.data,
+        p_page_id: pageParsed.data,
+        p_version_id: verParsed.data
+      });
+      if (error || !data) {
+        res.status(404).json({ error: "restore_failed", message: error?.message || "Version not found." });
+        return;
+      }
+      res.json(data);
+    }
+  );
+  app.get("/api/templates", auth, async (req, res) => {
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { data, error } = await client.from("templates").select("*").order("created_at", { ascending: false });
+    if (error) {
+      res.status(500).json({ error: "query_failed" });
+      return;
+    }
+    res.json({ templates: data ?? [] });
+  });
+  app.post("/api/templates", writeLimiter, auth, async (req, res) => {
+    const parsed = customTemplateCreateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "validation_failed", issues: parsed.error.flatten().fieldErrors });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { data, error } = await client.from("templates").insert({
+      user_id: req.user.id,
+      name: parsed.data.name,
+      description: parsed.data.description,
+      category: parsed.data.category,
+      page_type: parsed.data.page_type,
+      trim_size: parsed.data.trim_size,
+      layout_schema: parsed.data.layout_schema,
+      is_system: false
+    }).select("*").single();
+    if (error || !data) {
+      res.status(500).json({ error: "create_failed", message: "Could not save template." });
+      return;
+    }
+    res.status(201).json({ template: data });
+  });
+  app.delete("/api/templates/:templateId", writeLimiter, auth, async (req, res) => {
+    const tplParsed = uuidParamSchema.safeParse(req.params.templateId);
+    if (!tplParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { error } = await client.from("templates").delete().eq("id", tplParsed.data).eq("user_id", req.user.id).eq("is_system", false);
+    if (error) {
+      res.status(500).json({ error: "delete_failed" });
+      return;
+    }
+    res.json({ ok: true });
   });
   app.use("/api", (_req, res) => {
     res.status(404).json({ error: "not_found", message: "API endpoint not found." });

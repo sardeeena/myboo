@@ -62,3 +62,17 @@ export {
   illustrationStyleInputSchema,
   illustrationUploadRequestSchema,
 } from '../shared/illustrationSchemas.ts';
+
+export {
+  DESIGNER_ELEMENT_TYPES,
+  customTemplateCreateSchema,
+  designerElementTypeSchema,
+  pageBulkActionSchema,
+  pageCreateSchema,
+  pageElementInputSchema,
+  pageElementStyleSchema,
+  pageReorderSchema,
+  pageSaveLayoutSchema,
+  pageVersionCreateSchema,
+} from '../shared/pageDesignerSchemas.ts';
+

@@ -17,7 +17,13 @@ import {
   illustrationGenerateRequestSchema,
   illustrationStatusActionSchema,
   illustrationStyleInputSchema,
+  customTemplateCreateSchema,
   illustrationUploadRequestSchema,
+  pageBulkActionSchema,
+  pageCreateSchema,
+  pageReorderSchema,
+  pageSaveLayoutSchema,
+  pageVersionCreateSchema,
   planApprovalActionSchema,
   researchCollectionCreateSchema,
   researchRecordCreateSchema,
@@ -69,7 +75,12 @@ import {
   type WriterPageContent,
 } from '../shared/writerSchemas.ts';
 import { validateChildrenContent } from '../shared/contentSafety.ts';
-import { getGutterMarginIn } from '../shared/kdpSpecs.ts';
+import { getGutterMarginIn, type KdpSpecInput } from '../shared/kdpSpecs.ts';
+import {
+  getPageGeometryPt,
+  validatePageLayout,
+  type DesignerElement,
+} from '../shared/pageDesignerSchemas.ts';
 
 export { evaluatePlanApprovalGate, hasSignificantPlanChanges };
 
@@ -3377,6 +3388,857 @@ export function createApiApp(deps: ApiAppDeps = {}): express.Express {
       provider: getImageProviderDescriptor(),
       history: imageHistory,
     });
+  });
+
+  // ===========================================================================
+  // PHASE 6 — PAGE DESIGNER, TEMPLATES & VERSION HISTORY
+  // ===========================================================================
+
+  function extractKdpSpec(book: Record<string, any>): KdpSpecInput {
+    return {
+      book_format: book.book_format ?? 'paperback',
+      interior_type: book.interior_type ?? 'black_and_white',
+      paper_type: book.paper_type ?? 'white',
+      ink_type: book.ink_type ?? 'black',
+      trim_size: book.trim_size ?? '8.5x11',
+      target_page_count: Number(book.target_page_count ?? 80),
+      bleed_config: book.bleed_config === 'bleed' ? 'bleed' : 'no_bleed',
+    };
+  }
+
+  async function renumberRemainingPages(
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    client: any,
+    bookId: string,
+    userId: string,
+  ): Promise<void> {
+    const { data: rows } = await client
+      .from('book_pages')
+      .select('id, page_number')
+      .eq('book_id', bookId)
+      .eq('user_id', userId)
+      .order('page_number', { ascending: true });
+    if (!Array.isArray(rows) || rows.length === 0) return;
+    // Two-phase renumber avoids unique (book_id, page_number) collisions
+    for (let i = 0; i < rows.length; i += 1) {
+      await client
+        .from('book_pages')
+        .update({ page_number: 100000 + i + 1 })
+        .eq('id', rows[i].id)
+        .eq('book_id', bookId)
+        .eq('user_id', userId);
+    }
+    for (let i = 0; i < rows.length; i += 1) {
+      await client
+        .from('book_pages')
+        .update({ page_number: i + 1 })
+        .eq('id', rows[i].id)
+        .eq('book_id', bookId)
+        .eq('user_id', userId);
+    }
+  }
+
+  app.get('/api/books/:id/designer/overview', auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id', message: 'Invalid book ID.' });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data: book } = await client
+      .from('books')
+      .select('*')
+      .eq('id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+    if (!book) {
+      res.status(404).json({ error: 'not_found', message: 'Book not found or access denied.' });
+      return;
+    }
+
+    const [{ data: pages }, { data: allElements }, { data: illustrations }, { data: templates }] =
+      await Promise.all([
+        client
+          .from('book_pages')
+          .select('*')
+          .eq('book_id', idParsed.data)
+          .eq('user_id', req.user!.id)
+          .order('page_number', { ascending: true }),
+        client
+          .from('page_elements')
+          .select('id, page_id, element_type, z_index, x, y, width, height, rotation, content, style, locked, visible, group_id, name, illustration_id, provenance')
+          .eq('book_id', idParsed.data)
+          .eq('user_id', req.user!.id)
+          .order('z_index', { ascending: true }),
+        client
+          .from('illustrations')
+          .select('*')
+          .eq('book_id', idParsed.data)
+          .eq('user_id', req.user!.id)
+          .order('created_at', { ascending: false }),
+        client
+          .from('templates')
+          .select('*')
+          .order('created_at', { ascending: false }),
+      ]);
+
+    const enrichedIllustrations = await attachSignedUrls(
+      client,
+      Array.isArray(illustrations) ? illustrations : [],
+    );
+
+    const elementsByPage: Record<string, DesignerElement[]> = {};
+    for (const el of Array.isArray(allElements) ? allElements : []) {
+      const pid = el.page_id as string;
+      if (!elementsByPage[pid]) elementsByPage[pid] = [];
+      elementsByPage[pid].push(el);
+    }
+
+    res.json({
+      book,
+      pages: pages ?? [],
+      elementsByPage,
+      illustrations: enrichedIllustrations,
+      templates: templates ?? [],
+      geometry: getPageGeometryPt(extractKdpSpec(book), 1),
+    });
+  });
+
+  app.get('/api/books/:id/pages', auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data: book } = await client
+      .from('books')
+      .select('id')
+      .eq('id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+    if (!book) {
+      res.status(404).json({ error: 'not_found', message: 'Book not found or access denied.' });
+      return;
+    }
+    const { data, error } = await client
+      .from('book_pages')
+      .select('*')
+      .eq('book_id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .order('page_number', { ascending: true });
+    if (error) {
+      res.status(500).json({ error: 'query_failed' });
+      return;
+    }
+    res.json({ pages: data ?? [] });
+  });
+
+  app.post('/api/books/:id/pages', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const parsed = pageCreateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data: book } = await client
+      .from('books')
+      .select('*')
+      .eq('id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+    if (!book) {
+      res.status(404).json({ error: 'not_found', message: 'Book not found or access denied.' });
+      return;
+    }
+
+    // Validate cross-book illustration references before creating page
+    const illIds = Array.from(
+      new Set(
+        parsed.data.elements
+          .map((e) => e.illustration_id)
+          .filter((v): v is string => typeof v === 'string' && v.length > 0),
+      ),
+    );
+    if (illIds.length > 0) {
+      for (const illId of illIds) {
+        const { data: ownedIll } = await client
+          .from('illustrations')
+          .select('id')
+          .eq('id', illId)
+          .eq('book_id', idParsed.data)
+          .eq('user_id', req.user!.id)
+          .maybeSingle();
+        if (!ownedIll) {
+          res.status(404).json({
+            error: 'illustration_not_found',
+            message: 'Referenced illustration does not belong to this book.',
+          });
+          return;
+        }
+      }
+    }
+
+    const { data: lastPages } = await client
+      .from('book_pages')
+      .select('page_number')
+      .eq('book_id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .order('page_number', { ascending: false })
+      .limit(1);
+    const nextNum =
+      Array.isArray(lastPages) && lastPages[0] ? Number(lastPages[0].page_number) + 1 : 1;
+
+    const geom = getPageGeometryPt(extractKdpSpec(book), nextNum, parsed.data.bleed_enabled);
+    const { data: page, error: pageErr } = await client
+      .from('book_pages')
+      .insert({
+        book_id: idParsed.data,
+        user_id: req.user!.id,
+        template_id: parsed.data.template_id ?? null,
+        page_number: nextNum,
+        title: parsed.data.title,
+        section_title: parsed.data.section_title,
+        page_type: parsed.data.page_type,
+        difficulty_level: parsed.data.difficulty_level,
+        learning_objective: parsed.data.learning_objective,
+        notes: parsed.data.notes,
+        background_spec: parsed.data.background_spec,
+        page_width_pt: parsed.data.page_width_pt ?? geom.trimWidthPt,
+        page_height_pt: parsed.data.page_height_pt ?? geom.trimHeightPt,
+        bleed_enabled: parsed.data.bleed_enabled ?? (book.bleed_config === 'bleed'),
+        revision_number: 1,
+        approval_status: 'draft',
+        provenance: 'human_created',
+      })
+      .select('*')
+      .single();
+
+    if (pageErr || !page) {
+      res.status(500).json({ error: 'create_failed', message: 'Could not create page.' });
+      return;
+    }
+
+    const insertedElements: DesignerElement[] = [];
+    for (let i = 0; i < parsed.data.elements.length; i += 1) {
+      const el = parsed.data.elements[i];
+      const { data: savedEl } = await client
+        .from('page_elements')
+        .insert({
+          id: el.id ?? crypto.randomUUID(),
+          page_id: page.id,
+          book_id: idParsed.data,
+          user_id: req.user!.id,
+          element_type: el.element_type,
+          name: el.name ?? '',
+          z_index: el.z_index ?? i,
+          x: el.x,
+          y: el.y,
+          width: el.width,
+          height: el.height,
+          rotation: el.rotation ?? 0,
+          content: el.content ?? {},
+          style: el.style ?? {},
+          locked: Boolean(el.locked),
+          visible: el.visible !== false,
+          group_id: el.group_id ?? null,
+          illustration_id: el.illustration_id ?? null,
+          provenance: el.provenance ?? 'human_created',
+        })
+        .select('*')
+        .single();
+      if (savedEl) insertedElements.push(savedEl);
+    }
+
+    res.status(201).json({ page, elements: insertedElements });
+  });
+
+  app.post('/api/books/:id/pages/reorder', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const parsed = pageReorderSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const uniqueIds = new Set(parsed.data.page_ids);
+    if (uniqueIds.size !== parsed.data.page_ids.length) {
+      res.status(400).json({ error: 'duplicate_page_ids', message: 'Page reorder list contains duplicates.' });
+      return;
+    }
+    const { data, error } = await client.rpc('reorder_book_pages', {
+      p_book_id: idParsed.data,
+      p_page_ids: parsed.data.page_ids,
+    });
+    if (error || !data) {
+      res.status(400).json({ error: 'reorder_failed', message: error?.message || 'Could not reorder pages.' });
+      return;
+    }
+    res.json(data);
+  });
+
+  app.post('/api/books/:id/pages/bulk', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const parsed = pageBulkActionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data: book } = await client
+      .from('books')
+      .select('id')
+      .eq('id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+    if (!book) {
+      res.status(404).json({ error: 'not_found' });
+      return;
+    }
+
+    if (parsed.data.action === 'set_status') {
+      if (!parsed.data.approval_status) {
+        res.status(400).json({ error: 'missing_status', message: 'approval_status is required.' });
+        return;
+      }
+      for (const pid of parsed.data.page_ids) {
+        await client
+          .from('book_pages')
+          .update({ approval_status: parsed.data.approval_status })
+          .eq('id', pid)
+          .eq('book_id', idParsed.data)
+          .eq('user_id', req.user!.id);
+      }
+      res.json({ ok: true, count: parsed.data.page_ids.length });
+      return;
+    }
+
+    if (parsed.data.action === 'duplicate') {
+      const created: unknown[] = [];
+      for (const pid of parsed.data.page_ids) {
+        const { data } = await client.rpc('duplicate_book_page', {
+          p_book_id: idParsed.data,
+          p_page_id: pid,
+        });
+        if (data) created.push(data);
+      }
+      res.json({ ok: true, duplicated: created });
+      return;
+    }
+
+    // delete
+    for (const pid of parsed.data.page_ids) {
+      await client
+        .from('book_pages')
+        .delete()
+        .eq('id', pid)
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id);
+    }
+    await renumberRemainingPages(client, idParsed.data, req.user!.id);
+    res.json({ ok: true, deletedCount: parsed.data.page_ids.length });
+  });
+
+  app.get('/api/books/:id/pages/:pageId', auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    const pageParsed = uuidParamSchema.safeParse(req.params.pageId);
+    if (!idParsed.success || !pageParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const [{ data: book }, { data: page }, { data: elements }] = await Promise.all([
+      client.from('books').select('*').eq('id', idParsed.data).eq('user_id', req.user!.id).maybeSingle(),
+      client
+        .from('book_pages')
+        .select('*')
+        .eq('id', pageParsed.data)
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle(),
+      client
+        .from('page_elements')
+        .select('*')
+        .eq('page_id', pageParsed.data)
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .order('z_index', { ascending: true }),
+    ]);
+    if (!book || !page) {
+      res.status(404).json({ error: 'not_found', message: 'Page not found or access denied.' });
+      return;
+    }
+    const validationReport = validatePageLayout({
+      spec: extractKdpSpec(book),
+      pageNumber: Number(page.page_number ?? 1),
+      bleedOverride: page.bleed_enabled,
+      storedWidthPt: typeof page.page_width_pt === 'number' ? page.page_width_pt : null,
+      storedHeightPt: typeof page.page_height_pt === 'number' ? page.page_height_pt : null,
+      elements: Array.isArray(elements) ? elements : [],
+    });
+    res.json({ page, elements: elements ?? [], validationReport });
+  });
+
+  app.put(
+    '/api/books/:id/pages/:pageId/layout',
+    writeLimiter,
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const pageParsed = uuidParamSchema.safeParse(req.params.pageId);
+      if (!idParsed.success || !pageParsed.success) {
+        res.status(400).json({ error: 'invalid_id' });
+        return;
+      }
+      const parsed = pageSaveLayoutSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'validation_failed',
+          message: 'Page layout payload failed validation.',
+          issues: parsed.error.flatten().fieldErrors,
+        });
+        return;
+      }
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+
+      const [{ data: book }, { data: existingPage }] = await Promise.all([
+        client.from('books').select('*').eq('id', idParsed.data).eq('user_id', req.user!.id).maybeSingle(),
+        client
+          .from('book_pages')
+          .select('*')
+          .eq('id', pageParsed.data)
+          .eq('book_id', idParsed.data)
+          .eq('user_id', req.user!.id)
+          .maybeSingle(),
+      ]);
+
+      if (!book || !existingPage) {
+        res.status(404).json({ error: 'not_found', message: 'Page not found or access denied.' });
+        return;
+      }
+
+      // Cross-book illustration reference guard
+      const illIds = Array.from(
+        new Set(
+          parsed.data.elements
+            .map((e) => e.illustration_id)
+            .filter((v): v is string => typeof v === 'string' && v.length > 0),
+        ),
+      );
+      for (const illId of illIds) {
+        const { data: ownedIll } = await client
+          .from('illustrations')
+          .select('id')
+          .eq('id', illId)
+          .eq('book_id', idParsed.data)
+          .eq('user_id', req.user!.id)
+          .maybeSingle();
+        if (!ownedIll) {
+          res.status(404).json({
+            error: 'illustration_not_found',
+            message: 'Cannot reference an illustration from another book or user.',
+          });
+          return;
+        }
+      }
+
+      // Compute server-side KDP layout validation report
+      const normalizedEls: DesignerElement[] = parsed.data.elements.map((el, idx) => ({
+        ...el,
+        id: el.id ?? crypto.randomUUID(),
+        z_index: Number.isInteger(el.z_index) ? el.z_index : idx,
+      }));
+      const geom = getPageGeometryPt(
+        extractKdpSpec(book),
+        Number(existingPage.page_number ?? 1),
+        parsed.data.page_patch.bleed_enabled ?? existingPage.bleed_enabled,
+      );
+      const validationReport = validatePageLayout({
+        spec: extractKdpSpec(book),
+        pageNumber: Number(existingPage.page_number ?? 1),
+        bleedOverride: parsed.data.page_patch.bleed_enabled ?? existingPage.bleed_enabled,
+        storedWidthPt: parsed.data.page_patch.page_width_pt ?? geom.trimWidthPt,
+        storedHeightPt: parsed.data.page_patch.page_height_pt ?? geom.trimHeightPt,
+        elements: normalizedEls,
+      });
+
+      const patchToSave = {
+        ...parsed.data.page_patch,
+        page_width_pt: parsed.data.page_patch.page_width_pt ?? geom.trimWidthPt,
+        page_height_pt: parsed.data.page_patch.page_height_pt ?? geom.trimHeightPt,
+        validation_report: validationReport,
+      };
+
+      const { data: saved, error: rpcErr } = await client.rpc('save_page_layout', {
+        p_book_id: idParsed.data,
+        p_page_id: pageParsed.data,
+        p_expected_revision: parsed.data.expected_revision ?? null,
+        p_page_patch: patchToSave,
+        p_elements: normalizedEls,
+      });
+
+      if (rpcErr) {
+        const msg = rpcErr.message || '';
+        if (rpcErr.code === '40001' || /revision conflict/i.test(msg)) {
+          const [{ data: latestPage }, { data: latestEls }] = await Promise.all([
+            client
+              .from('book_pages')
+              .select('*')
+              .eq('id', pageParsed.data)
+              .eq('book_id', idParsed.data)
+              .eq('user_id', req.user!.id)
+              .maybeSingle(),
+            client
+              .from('page_elements')
+              .select('*')
+              .eq('page_id', pageParsed.data)
+              .eq('book_id', idParsed.data)
+              .eq('user_id', req.user!.id)
+              .order('z_index', { ascending: true }),
+          ]);
+          res.status(409).json({
+            error: 'revision_conflict',
+            message:
+              'This page was modified in another tab or session. Reload the latest version or choose to keep your edits as a new version.',
+            currentPage: latestPage ?? null,
+            currentElements: latestEls ?? [],
+          });
+          return;
+        }
+        res.status(500).json({ error: 'save_failed', message: msg || 'Could not save page layout.' });
+        return;
+      }
+
+      res.json({
+        ...(saved as Record<string, unknown>),
+        validationReport,
+      });
+    },
+  );
+
+  app.post(
+    '/api/books/:id/pages/:pageId/duplicate',
+    writeLimiter,
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const pageParsed = uuidParamSchema.safeParse(req.params.pageId);
+      if (!idParsed.success || !pageParsed.success) {
+        res.status(400).json({ error: 'invalid_id' });
+        return;
+      }
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+      const { data, error } = await client.rpc('duplicate_book_page', {
+        p_book_id: idParsed.data,
+        p_page_id: pageParsed.data,
+      });
+      if (error || !data) {
+        res.status(404).json({ error: 'duplicate_failed', message: error?.message || 'Page not found.' });
+        return;
+      }
+      res.status(201).json(data);
+    },
+  );
+
+  app.delete(
+    '/api/books/:id/pages/:pageId',
+    writeLimiter,
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const pageParsed = uuidParamSchema.safeParse(req.params.pageId);
+      if (!idParsed.success || !pageParsed.success) {
+        res.status(400).json({ error: 'invalid_id' });
+        return;
+      }
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+      const { data: existing } = await client
+        .from('book_pages')
+        .select('id')
+        .eq('id', pageParsed.data)
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+      if (!existing) {
+        res.status(404).json({ error: 'not_found' });
+        return;
+      }
+      const { error } = await client
+        .from('book_pages')
+        .delete()
+        .eq('id', pageParsed.data)
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id);
+      if (error) {
+        res.status(500).json({ error: 'delete_failed' });
+        return;
+      }
+      await renumberRemainingPages(client, idParsed.data, req.user!.id);
+      res.json({ ok: true });
+    },
+  );
+
+  app.post(
+    '/api/books/:id/pages/:pageId/validate',
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const pageParsed = uuidParamSchema.safeParse(req.params.pageId);
+      if (!idParsed.success || !pageParsed.success) {
+        res.status(400).json({ error: 'invalid_id' });
+        return;
+      }
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+      const [{ data: book }, { data: page }, { data: elements }] = await Promise.all([
+        client.from('books').select('*').eq('id', idParsed.data).eq('user_id', req.user!.id).maybeSingle(),
+        client
+          .from('book_pages')
+          .select('*')
+          .eq('id', pageParsed.data)
+          .eq('book_id', idParsed.data)
+          .eq('user_id', req.user!.id)
+          .maybeSingle(),
+        client
+          .from('page_elements')
+          .select('*')
+          .eq('page_id', pageParsed.data)
+          .eq('book_id', idParsed.data)
+          .eq('user_id', req.user!.id),
+      ]);
+      if (!book || !page) {
+        res.status(404).json({ error: 'not_found' });
+        return;
+      }
+      const report = validatePageLayout({
+        spec: extractKdpSpec(book),
+        pageNumber: Number(page.page_number ?? 1),
+        bleedOverride: page.bleed_enabled,
+        storedWidthPt: typeof page.page_width_pt === 'number' ? page.page_width_pt : null,
+        storedHeightPt: typeof page.page_height_pt === 'number' ? page.page_height_pt : null,
+        elements: Array.isArray(elements) ? elements : [],
+      });
+      res.json({ validationReport: report });
+    },
+  );
+
+  // Page Version History (immutable snapshots)
+  app.get('/api/books/:id/pages/:pageId/versions', auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    const pageParsed = uuidParamSchema.safeParse(req.params.pageId);
+    if (!idParsed.success || !pageParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data, error } = await client
+      .from('page_versions')
+      .select('*')
+      .eq('page_id', pageParsed.data)
+      .eq('book_id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .order('version_number', { ascending: false });
+    if (error) {
+      res.status(500).json({ error: 'query_failed' });
+      return;
+    }
+    res.json({ versions: data ?? [] });
+  });
+
+  app.post(
+    '/api/books/:id/pages/:pageId/versions',
+    writeLimiter,
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const pageParsed = uuidParamSchema.safeParse(req.params.pageId);
+      if (!idParsed.success || !pageParsed.success) {
+        res.status(400).json({ error: 'invalid_id' });
+        return;
+      }
+      const parsed = pageVersionCreateSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
+        return;
+      }
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+      const { data, error } = await client.rpc('create_page_version', {
+        p_book_id: idParsed.data,
+        p_page_id: pageParsed.data,
+        p_label: parsed.data.label,
+        p_summary: parsed.data.summary,
+        p_version_kind: parsed.data.version_kind,
+      });
+      if (error || !data) {
+        res.status(404).json({ error: 'version_create_failed', message: error?.message || 'Page not found.' });
+        return;
+      }
+      res.status(201).json({ version: data });
+    },
+  );
+
+  app.post(
+    '/api/books/:id/pages/:pageId/versions/:versionId/restore',
+    writeLimiter,
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const pageParsed = uuidParamSchema.safeParse(req.params.pageId);
+      const verParsed = uuidParamSchema.safeParse(req.params.versionId);
+      if (!idParsed.success || !pageParsed.success || !verParsed.success) {
+        res.status(400).json({ error: 'invalid_id' });
+        return;
+      }
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+      const { data, error } = await client.rpc('restore_page_version', {
+        p_book_id: idParsed.data,
+        p_page_id: pageParsed.data,
+        p_version_id: verParsed.data,
+      });
+      if (error || !data) {
+        res.status(404).json({ error: 'restore_failed', message: error?.message || 'Version not found.' });
+        return;
+      }
+      res.json(data);
+    },
+  );
+
+  // Reusable Custom Templates
+  app.get('/api/templates', auth, async (req: AuthenticatedRequest, res) => {
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data, error } = await client
+      .from('templates')
+      .select('*')
+      .order('created_at', { ascending: false });
+    if (error) {
+      res.status(500).json({ error: 'query_failed' });
+      return;
+    }
+    res.json({ templates: data ?? [] });
+  });
+
+  app.post('/api/templates', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
+    const parsed = customTemplateCreateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data, error } = await client
+      .from('templates')
+      .insert({
+        user_id: req.user!.id,
+        name: parsed.data.name,
+        description: parsed.data.description,
+        category: parsed.data.category,
+        page_type: parsed.data.page_type,
+        trim_size: parsed.data.trim_size,
+        layout_schema: parsed.data.layout_schema,
+        is_system: false,
+      })
+      .select('*')
+      .single();
+    if (error || !data) {
+      res.status(500).json({ error: 'create_failed', message: 'Could not save template.' });
+      return;
+    }
+    res.status(201).json({ template: data });
+  });
+
+  app.delete('/api/templates/:templateId', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
+    const tplParsed = uuidParamSchema.safeParse(req.params.templateId);
+    if (!tplParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { error } = await client
+      .from('templates')
+      .delete()
+      .eq('id', tplParsed.data)
+      .eq('user_id', req.user!.id)
+      .eq('is_system', false);
+    if (error) {
+      res.status(500).json({ error: 'delete_failed' });
+      return;
+    }
+    res.json({ ok: true });
   });
 
   app.use('/api', (_req, res) => {

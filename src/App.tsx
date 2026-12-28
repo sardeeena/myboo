@@ -13,6 +13,7 @@ import { BookWorkspaceView } from './modules/BookWorkspaceView.tsx';
 import { DashboardView } from './modules/DashboardView.tsx';
 import { IllustrationLabView } from './modules/IllustrationLabView.tsx';
 import { MyBooksView } from './modules/MyBooksView.tsx';
+import { PageDesignerView } from './modules/PageDesignerView.tsx';
 import { PhaseWorkspaceView } from './modules/PhaseWorkspaceView.tsx';
 import { ResearchLabView } from './modules/ResearchLabView.tsx';
 import { SettingsView } from './modules/SettingsView.tsx';
@@ -39,6 +40,7 @@ function StudioShell() {
     if (activeNav === 'planner') return <BookPlannerView />;
     if (activeNav === 'writer') return <AIWriterView />;
     if (activeNav === 'illustrations') return <IllustrationLabView />;
+    if (activeNav === 'designer') return <PageDesignerView />;
     if (activeNav === 'settings') return <SettingsView />;
     if (currentModule) return <PhaseWorkspaceView module={currentModule} />;
     return <DashboardView />;
@@ -51,7 +53,11 @@ function StudioShell() {
       <div className="flex-1 flex flex-col min-w-0">
         <TopBar onOpenMobileMenu={() => setMobileMenuOpen(true)} />
 
-        <main className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-8 py-6 sm:py-8">
+        <main
+          className={`flex-1 w-full mx-auto px-4 sm:px-8 py-6 sm:py-8 ${
+            activeNav === 'designer' ? 'max-w-[1600px]' : 'max-w-[1280px]'
+          }`}
+        >
           <SetupBanner />
           {renderMainContent()}
         </main>

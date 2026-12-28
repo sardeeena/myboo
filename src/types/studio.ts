@@ -284,15 +284,15 @@ export const NAV_MODULES: NavModuleMeta[] = [
     label: 'Page Designer',
     group: 'production',
     phase: 6,
-    status: 'planned',
+    status: 'active',
     summary:
-      'Deterministic structured page editor supporting text blocks, writing lines, dotted tracing paths, shapes, worksheets, and placed illustrations.',
-    tables: ['book_pages', 'page_elements', 'templates'],
+      'Deterministic structured page editor supporting 16 editable element types, KDP bleed/gutter guides, reusable templates, placed Illustration Lab assets, and immutable page versions.',
+    tables: ['book_pages', 'page_elements', 'page_versions', 'templates'],
     capabilities: [
-      'Page-by-page strip navigation, reorder, duplicate, and delete',
-      'Vector-accurate writing lines, dotted tracing letters, and answer boxes',
-      'Strict separation of text layers from illustration assets',
-      'Reusable layout templates stored as structured JSON schemas',
+      'Real trim-size canvas (72 pt/in) with zoom, pan, rulers, grid, snapping, and gutter shading',
+      '16 independently editable structured elements with overflow warnings (never flattened)',
+      'Illustration Lab asset picker preserving provenance and version refs via private signed URLs',
+      '11 built-in templates, custom reusable layouts, undo/redo, autosave, and optimistic concurrency',
     ],
   },
   {

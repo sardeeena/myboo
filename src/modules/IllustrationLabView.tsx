@@ -8,6 +8,7 @@ import {
   History,
   Image as ImageIcon,
   Layers,
+  LayoutTemplate,
   Palette,
   PenTool,
   RefreshCw,
@@ -777,6 +778,14 @@ export function IllustrationLabView() {
           >
             <PenTool className="w-3.5 h-3.5" />
             AI Writer
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveNav('designer')}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-border bg-paper text-xs font-medium text-ink hover:bg-ivory-deep cursor-pointer"
+          >
+            <LayoutTemplate className="w-3.5 h-3.5" />
+            Page Designer
           </button>
           <button
             type="button"

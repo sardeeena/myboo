@@ -8,7 +8,7 @@ Workflow: **Research → Plan → Write → Illustrate → Design → Validate �
 
 - **Frontend:** React 19, TypeScript, Vite 8, Tailwind CSS v4
 - **Backend:** Node.js 22+ & Express (`server.ts` / `server/app.ts`)
-- **Database, Auth & Storage:** **Supabase** (PostgreSQL with RLS across 23 tables, Supabase Auth, private Storage buckets `book-assets` and `book-exports`)
+- **Database, Auth & Storage:** **Supabase** (PostgreSQL with RLS across 24 tables, Supabase Auth, private Storage buckets `book-assets` and `book-exports`)
 - **AI Text & Image Adapters:** Server-side `@google/genai` (Interactions API) behind provider-independent interfaces — **zero browser API keys**, **zero Firebase**
 
 ## Implemented Phases
@@ -24,6 +24,11 @@ Workflow: **Research → Plan → Write → Illustrate → Design → Validate �
   - Secure manual upload (PNG/JPEG/WebP, magic-byte inspection, MIME mismatch rejection, dimensions, SHA-256 duplicate detection).
   - Optional paid server-side image generation adapter (`gemini-3.1-flash-lite-image` / `gemini-nano-banana-3`) with honest cost, capability, and licensing notices.
   - Automated technical QC separated from human review checks, approve/attach-to-page (`element_type: 'image'`, never overwriting text layers), and safe delete protections (refuses approved assets).
+- **Phase 6 — Page Designer:**
+  - Interactive 3-panel layout editor (`Pages` thumbnails & bulk ops, `Design Canvas` in real `72 pt/in` trim geometry with zoom/fit/pan/rulers/grid/snap/bleed/gutter, `Inspector` with Style/Page/Layers/KDP tabs).
+  - 16 independently editable structured elements (never flattened) with text overflow warnings.
+  - Illustration Lab asset picker preserving provenance, version refs, and private signed URLs.
+  - 11 built-in reusable page templates + save/reuse custom layouts, bounded undo/redo, debounced autosave with crash recovery, optimistic concurrency conflict resolution (`409`), and immutable `page_versions` history.
 
 ## Local Development
 
@@ -41,4 +46,4 @@ Without Supabase credentials, the studio runs honestly in **Local Development Mo
 ## Documentation
 
 - [Architecture](docs/ARCHITECTURE.md)
-- [Supabase Setup & Migrations (`0001`–`0005`)](docs/SUPABASE_SETUP.md)
+- [Supabase Setup & Migrations (`0001`–`0006`)](docs/SUPABASE_SETUP.md)
