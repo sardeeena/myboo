@@ -1323,6 +1323,15 @@ export function BookPlannerView() {
             />
 
             <div className="space-y-2">
+              {approvalStatus === 'approved' && (
+                <button
+                  type="button"
+                  onClick={() => setActiveNav('writer')}
+                  className="w-full px-3 py-2 text-xs font-medium bg-amber-accent text-paper rounded hover:opacity-90 cursor-pointer"
+                >
+                  Open AI Writer
+                </button>
+              )}
               <button
                 type="button"
                 disabled={transitioning || !savedPlan || isDirty || savedPlan.pages.length === 0}

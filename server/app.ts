@@ -1,9 +1,11 @@
 import express from 'express';
 import { rateLimit } from 'express-rate-limit';
+import { z } from 'zod';
 import { buildPublicStatus, getServerConfig } from './config.ts';
 import { requireSupabaseAuth, type AuthenticatedRequest } from './authMiddleware.ts';
 import { createUserSupabaseClient } from './supabase.ts';
 import {
+  bookContinuitySchema,
   bookCreateSchema,
   bookPlanUpsertSchema,
   bookUpdateSchema,
@@ -14,10 +16,47 @@ import {
   researchRecordCreateSchema,
   researchRecordUpdateSchema,
   uuidParamSchema,
+  writerDraftStatusActionSchema,
+  writerGenerateRequestSchema,
+  writerManualSaveSchema,
+  writerSectionGenerateRequestSchema,
+  writerValidateSchema,
 } from './validation.ts';
-import { getTextProviderDescriptor } from './providers.ts';
+import {
+  createConfiguredTextProvider,
+  getTextProviderDescriptor,
+  WriterProviderError,
+  type TextProviderAdapter,
+} from './providers.ts';
+import {
+  evaluatePlanApprovalGate,
+  evaluateUsageLimits,
+  hasSignificantPlanChanges,
+  runPageGeneration,
+  verifyPageBelongsToApprovedPlan,
+  type BookPlanForGate,
+  type PlanPageSnapshot,
+} from './writerService.ts';
+import {
+  computeReadingMetrics,
+  convertWriterContentToPageElements,
+  flattenWriterContentToText,
+  writerPageContentSchema,
+  type BookContinuity,
+  type WriterPageContent,
+} from '../shared/writerSchemas.ts';
+import { validateChildrenContent } from '../shared/contentSafety.ts';
+import { getGutterMarginIn } from '../shared/kdpSpecs.ts';
 
-function isAllowedOrigin(origin: string | undefined, host: string | undefined, appUrl: string): boolean {
+export { evaluatePlanApprovalGate, hasSignificantPlanChanges };
+
+const planPageIdParamSchema = z.string().trim().min(1).max(120);
+
+function isAllowedOrigin(
+  origin: string | undefined,
+  host: string | undefined,
+  appUrl: string,
+): boolean {
   if (!origin) return true;
   try {
     const parsedOrigin = new URL(origin);
@@ -32,74 +71,25 @@ function isAllowedOrigin(origin: string | undefined, host: string | undefined, a
   }
 }
 
-/**
- * Pure helper evaluating whether structural changes require invalidating an approved book plan.
- */
-export function hasSignificantPlanChanges(
-  previous: { objectives?: unknown; sections?: unknown; pages?: unknown } | null,
-  next: { objectives: unknown; sections: unknown; pages: unknown },
-): boolean {
-  if (!previous) return false;
-  return (
-    JSON.stringify(previous.objectives ?? []) !== JSON.stringify(next.objectives) ||
-    JSON.stringify(previous.sections ?? []) !== JSON.stringify(next.sections) ||
-    JSON.stringify(previous.pages ?? []) !== JSON.stringify(next.pages)
-  );
+export interface ApiAppDeps {
+  authMiddleware?: express.RequestHandler;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  createClient?: (accessToken: string) => any;
+  textProviderFactory?: () => TextProviderAdapter;
+  aiRateLimitMax?: number;
 }
 
-/**
- * Pure helper checking whether a book plan satisfies the server-side AI Writer approval gate.
- */
-export function evaluatePlanApprovalGate(
-  plan: {
-    approval_status?: string;
-    revision_number?: number;
-    approved_revision?: number | null;
-    pages?: unknown[];
-  } | null,
-): { allowed: boolean; reason: string; approvalStatus: string } {
-  if (!plan) {
-    return {
-      allowed: false,
-      reason: 'No book plan exists yet. Create and approve a plan in Book Planner before AI writing.',
-      approvalStatus: 'missing',
-    };
-  }
-  if (!Array.isArray(plan.pages) || plan.pages.length === 0) {
-    return {
-      allowed: false,
-      reason: 'Book plan has no outlined pages yet.',
-      approvalStatus: plan.approval_status ?? 'draft',
-    };
-  }
-  if (plan.approval_status !== 'approved') {
-    return {
-      allowed: false,
-      reason: `Book plan status is "${plan.approval_status}". Explicit approval is required before AI Writer can generate content.`,
-      approvalStatus: plan.approval_status ?? 'draft',
-    };
-  }
-  if (
-    typeof plan.approved_revision !== 'number' ||
-    typeof plan.revision_number !== 'number' ||
-    plan.approved_revision !== plan.revision_number
-  ) {
-    return {
-      allowed: false,
-      reason: 'The plan was modified after approval. Review and re-approve the latest revision before AI writing.',
-      approvalStatus: 'changes_requiring_reapproval',
-    };
-  }
-  return {
-    allowed: true,
-    reason: `Approved at revision ${plan.approved_revision}.`,
-    approvalStatus: 'approved',
-  };
+function getStartOfUtcDayIso(): string {
+  const now = new Date();
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())).toISOString();
 }
 
-export function createApiApp(): express.Express {
+export function createApiApp(deps: ApiAppDeps = {}): express.Express {
   const cfg = getServerConfig();
   const app = express();
+  const auth = deps.authMiddleware ?? requireSupabaseAuth;
+  const getClient = deps.createClient ?? createUserSupabaseClient;
+  const getTextProvider = deps.textProviderFactory ?? createConfiguredTextProvider;
 
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
@@ -142,6 +132,17 @@ export function createApiApp(): express.Express {
     message: { error: 'rate_limited', message: 'Too many write requests. Please slow down.' },
   });
 
+  const aiGenerationLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: deps.aiRateLimitMax ?? 12,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+      error: 'ai_rate_limited',
+      message: 'AI generation rate limit reached. Please wait a moment before generating again.',
+    },
+  });
+
   app.use('/api', apiLimiter);
 
   app.get('/api/health', (_req, res) => {
@@ -152,12 +153,46 @@ export function createApiApp(): express.Express {
     res.json(buildPublicStatus(getServerConfig()));
   });
 
+  // Helper to fetch daily usage counters for a user + book
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  async function fetchDailyUsage(client: any, userId: string, bookId: string) {
+    const startOfDay = getStartOfUtcDayIso();
+    const [{ data: userRows }, { data: bookRows }] = await Promise.all([
+      client
+        .from('ai_generations')
+        .select('estimated_cost_usd, input_tokens, output_tokens, estimated_input_tokens, estimated_output_tokens, status, created_at')
+        .eq('user_id', userId)
+        .gte('created_at', startOfDay),
+      client
+        .from('ai_generations')
+        .select('estimated_cost_usd, input_tokens, output_tokens, status, created_at')
+        .eq('user_id', userId)
+        .eq('book_id', bookId)
+        .gte('created_at', startOfDay),
+    ]);
+
+    const uRows = Array.isArray(userRows) ? userRows : [];
+    const bRows = Array.isArray(bookRows) ? bookRows : [];
+
+    const userCostTodayUsd = uRows.reduce(
+      (sum: number, r: { estimated_cost_usd?: number | null }) =>
+        sum + (typeof r.estimated_cost_usd === 'number' ? r.estimated_cost_usd : 0),
+      0,
+    );
+
+    return {
+      userGenerationsToday: uRows.length,
+      bookGenerationsToday: bRows.length,
+      userCostTodayUsd: Math.round(userCostTodayUsd * 100000) / 100000,
+    };
+  }
+
   // ===========================================================================
   // BOOKS CRUD (all cloud writes routed through Express for Zod + rate limits)
   // ===========================================================================
 
-  app.get('/api/books', requireSupabaseAuth, async (req: AuthenticatedRequest, res) => {
-    const client = createUserSupabaseClient(req.accessToken!);
+  app.get('/api/books', auth, async (req: AuthenticatedRequest, res) => {
+    const client = getClient(req.accessToken!);
     if (!client) {
       res.status(503).json({ error: 'supabase_not_configured' });
       return;
@@ -177,14 +212,14 @@ export function createApiApp(): express.Express {
     res.json({ books: data ?? [] });
   });
 
-  app.get('/api/books/:id', requireSupabaseAuth, async (req: AuthenticatedRequest, res) => {
+  app.get('/api/books/:id', auth, async (req: AuthenticatedRequest, res) => {
     const idParsed = uuidParamSchema.safeParse(req.params.id);
     if (!idParsed.success) {
       res.status(400).json({ error: 'invalid_id', message: 'Invalid book ID.' });
       return;
     }
 
-    const client = createUserSupabaseClient(req.accessToken!);
+    const client = getClient(req.accessToken!);
     if (!client) {
       res.status(503).json({ error: 'supabase_not_configured' });
       return;
@@ -205,7 +240,7 @@ export function createApiApp(): express.Express {
     res.json({ book: data });
   });
 
-  app.post('/api/books', writeLimiter, requireSupabaseAuth, async (req: AuthenticatedRequest, res) => {
+  app.post('/api/books', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
     const parsed = bookCreateSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({
@@ -216,7 +251,7 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const client = createUserSupabaseClient(req.accessToken!);
+    const client = getClient(req.accessToken!);
     if (!client) {
       res.status(503).json({ error: 'supabase_not_configured' });
       return;
@@ -237,7 +272,7 @@ export function createApiApp(): express.Express {
     res.status(201).json({ book });
   });
 
-  app.patch('/api/books/:id', writeLimiter, requireSupabaseAuth, async (req: AuthenticatedRequest, res) => {
+  app.patch('/api/books/:id', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
     const idParsed = uuidParamSchema.safeParse(req.params.id);
     if (!idParsed.success) {
       res.status(400).json({ error: 'invalid_id', message: 'Invalid book ID.' });
@@ -259,13 +294,12 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const client = createUserSupabaseClient(req.accessToken!);
+    const client = getClient(req.accessToken!);
     if (!client) {
       res.status(503).json({ error: 'supabase_not_configured' });
       return;
     }
 
-    // Atomic RPC updates both books and parent projects in one transaction
     const { data: book, error } = await client.rpc('update_book_with_project', {
       p_book_id: idParsed.data,
       p_patch: bodyParsed.data,
@@ -279,14 +313,14 @@ export function createApiApp(): express.Express {
     res.json({ book });
   });
 
-  app.post('/api/books/:id/archive', writeLimiter, requireSupabaseAuth, async (req: AuthenticatedRequest, res) => {
+  app.post('/api/books/:id/archive', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
     const idParsed = uuidParamSchema.safeParse(req.params.id);
     if (!idParsed.success) {
       res.status(400).json({ error: 'invalid_id', message: 'Invalid book ID.' });
       return;
     }
 
-    const client = createUserSupabaseClient(req.accessToken!);
+    const client = getClient(req.accessToken!);
     if (!client) {
       res.status(503).json({ error: 'supabase_not_configured' });
       return;
@@ -304,14 +338,14 @@ export function createApiApp(): express.Express {
     res.json({ book });
   });
 
-  app.post('/api/books/:id/restore', writeLimiter, requireSupabaseAuth, async (req: AuthenticatedRequest, res) => {
+  app.post('/api/books/:id/restore', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
     const idParsed = uuidParamSchema.safeParse(req.params.id);
     if (!idParsed.success) {
       res.status(400).json({ error: 'invalid_id', message: 'Invalid book ID.' });
       return;
     }
 
-    const client = createUserSupabaseClient(req.accessToken!);
+    const client = getClient(req.accessToken!);
     if (!client) {
       res.status(503).json({ error: 'supabase_not_configured' });
       return;
@@ -329,14 +363,14 @@ export function createApiApp(): express.Express {
     res.json({ book });
   });
 
-  app.delete('/api/books/:id', writeLimiter, requireSupabaseAuth, async (req: AuthenticatedRequest, res) => {
+  app.delete('/api/books/:id', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
     const idParsed = uuidParamSchema.safeParse(req.params.id);
     if (!idParsed.success) {
       res.status(400).json({ error: 'invalid_id', message: 'Invalid book ID.' });
       return;
     }
 
-    const client = createUserSupabaseClient(req.accessToken!);
+    const client = getClient(req.accessToken!);
     if (!client) {
       res.status(503).json({ error: 'supabase_not_configured' });
       return;
@@ -373,14 +407,14 @@ export function createApiApp(): express.Express {
   // VERSION SNAPSHOTS (v2 atomic snapshots + recovery + project sync)
   // ===========================================================================
 
-  app.get('/api/books/:id/versions', requireSupabaseAuth, async (req: AuthenticatedRequest, res) => {
+  app.get('/api/books/:id/versions', auth, async (req: AuthenticatedRequest, res) => {
     const idParsed = uuidParamSchema.safeParse(req.params.id);
     if (!idParsed.success) {
       res.status(400).json({ error: 'invalid_id', message: 'Invalid book ID.' });
       return;
     }
 
-    const client = createUserSupabaseClient(req.accessToken!);
+    const client = getClient(req.accessToken!);
     if (!client) {
       res.status(503).json({ error: 'supabase_not_configured' });
       return;
@@ -401,7 +435,7 @@ export function createApiApp(): express.Express {
     res.json({ versions: data ?? [] });
   });
 
-  app.post('/api/books/:id/versions', writeLimiter, requireSupabaseAuth, async (req: AuthenticatedRequest, res) => {
+  app.post('/api/books/:id/versions', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
     const idParsed = uuidParamSchema.safeParse(req.params.id);
     if (!idParsed.success) {
       res.status(400).json({ error: 'invalid_id', message: 'Invalid book ID.' });
@@ -418,7 +452,7 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const client = createUserSupabaseClient(req.accessToken!);
+    const client = getClient(req.accessToken!);
     if (!client) {
       res.status(503).json({ error: 'supabase_not_configured' });
       return;
@@ -442,7 +476,7 @@ export function createApiApp(): express.Express {
   app.post(
     '/api/books/:id/versions/:versionId/restore',
     writeLimiter,
-    requireSupabaseAuth,
+    auth,
     async (req: AuthenticatedRequest, res) => {
       const idParsed = uuidParamSchema.safeParse(req.params.id);
       const versionParsed = uuidParamSchema.safeParse(req.params.versionId);
@@ -451,7 +485,7 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      const client = createUserSupabaseClient(req.accessToken!);
+      const client = getClient(req.accessToken!);
       if (!client) {
         res.status(503).json({ error: 'supabase_not_configured' });
         return;
@@ -475,14 +509,14 @@ export function createApiApp(): express.Express {
   // PROJECT ACTIVITIES
   // ===========================================================================
 
-  app.get('/api/books/:id/activities', requireSupabaseAuth, async (req: AuthenticatedRequest, res) => {
+  app.get('/api/books/:id/activities', auth, async (req: AuthenticatedRequest, res) => {
     const idParsed = uuidParamSchema.safeParse(req.params.id);
     if (!idParsed.success) {
       res.status(400).json({ error: 'invalid_id', message: 'Invalid book ID.' });
       return;
     }
 
-    const client = createUserSupabaseClient(req.accessToken!);
+    const client = getClient(req.accessToken!);
     if (!client) {
       res.status(503).json({ error: 'supabase_not_configured' });
       return;
@@ -504,7 +538,7 @@ export function createApiApp(): express.Express {
     res.json({ activities: data ?? [] });
   });
 
-  app.post('/api/books/:id/activities', writeLimiter, requireSupabaseAuth, async (req: AuthenticatedRequest, res) => {
+  app.post('/api/books/:id/activities', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
     const idParsed = uuidParamSchema.safeParse(req.params.id);
     if (!idParsed.success) {
       res.status(400).json({ error: 'invalid_id', message: 'Invalid book ID.' });
@@ -517,7 +551,7 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const client = createUserSupabaseClient(req.accessToken!);
+    const client = getClient(req.accessToken!);
     if (!client) {
       res.status(503).json({ error: 'supabase_not_configured' });
       return;
@@ -547,13 +581,13 @@ export function createApiApp(): express.Express {
   // PHASE 3: RESEARCH LAB
   // ===========================================================================
 
-  app.get('/api/books/:id/research/collections', requireSupabaseAuth, async (req: AuthenticatedRequest, res) => {
+  app.get('/api/books/:id/research/collections', auth, async (req: AuthenticatedRequest, res) => {
     const idParsed = uuidParamSchema.safeParse(req.params.id);
     if (!idParsed.success) {
       res.status(400).json({ error: 'invalid_id', message: 'Invalid book ID.' });
       return;
     }
-    const client = createUserSupabaseClient(req.accessToken!);
+    const client = getClient(req.accessToken!);
     if (!client) {
       res.status(503).json({ error: 'supabase_not_configured' });
       return;
@@ -571,7 +605,7 @@ export function createApiApp(): express.Express {
     res.json({ collections: data ?? [] });
   });
 
-  app.post('/api/books/:id/research/collections', writeLimiter, requireSupabaseAuth, async (req: AuthenticatedRequest, res) => {
+  app.post('/api/books/:id/research/collections', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
     const idParsed = uuidParamSchema.safeParse(req.params.id);
     if (!idParsed.success) {
       res.status(400).json({ error: 'invalid_id', message: 'Invalid book ID.' });
@@ -582,7 +616,7 @@ export function createApiApp(): express.Express {
       res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
       return;
     }
-    const client = createUserSupabaseClient(req.accessToken!);
+    const client = getClient(req.accessToken!);
     if (!client) {
       res.status(503).json({ error: 'supabase_not_configured' });
       return;
@@ -599,13 +633,13 @@ export function createApiApp(): express.Express {
     res.status(201).json({ collection: data });
   });
 
-  app.get('/api/books/:id/research', requireSupabaseAuth, async (req: AuthenticatedRequest, res) => {
+  app.get('/api/books/:id/research', auth, async (req: AuthenticatedRequest, res) => {
     const idParsed = uuidParamSchema.safeParse(req.params.id);
     if (!idParsed.success) {
       res.status(400).json({ error: 'invalid_id', message: 'Invalid book ID.' });
       return;
     }
-    const client = createUserSupabaseClient(req.accessToken!);
+    const client = getClient(req.accessToken!);
     if (!client) {
       res.status(503).json({ error: 'supabase_not_configured' });
       return;
@@ -623,7 +657,7 @@ export function createApiApp(): express.Express {
     res.json({ records: data ?? [] });
   });
 
-  app.post('/api/books/:id/research', writeLimiter, requireSupabaseAuth, async (req: AuthenticatedRequest, res) => {
+  app.post('/api/books/:id/research', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
     const idParsed = uuidParamSchema.safeParse(req.params.id);
     if (!idParsed.success) {
       res.status(400).json({ error: 'invalid_id', message: 'Invalid book ID.' });
@@ -634,7 +668,7 @@ export function createApiApp(): express.Express {
       res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
       return;
     }
-    const client = createUserSupabaseClient(req.accessToken!);
+    const client = getClient(req.accessToken!);
     if (!client) {
       res.status(503).json({ error: 'supabase_not_configured' });
       return;
@@ -654,7 +688,7 @@ export function createApiApp(): express.Express {
   app.patch(
     '/api/books/:id/research/:recordId',
     writeLimiter,
-    requireSupabaseAuth,
+    auth,
     async (req: AuthenticatedRequest, res) => {
       const idParsed = uuidParamSchema.safeParse(req.params.id);
       const recordParsed = uuidParamSchema.safeParse(req.params.recordId);
@@ -667,7 +701,7 @@ export function createApiApp(): express.Express {
         res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
         return;
       }
-      const client = createUserSupabaseClient(req.accessToken!);
+      const client = getClient(req.accessToken!);
       if (!client) {
         res.status(503).json({ error: 'supabase_not_configured' });
         return;
@@ -691,7 +725,7 @@ export function createApiApp(): express.Express {
   app.delete(
     '/api/books/:id/research/:recordId',
     writeLimiter,
-    requireSupabaseAuth,
+    auth,
     async (req: AuthenticatedRequest, res) => {
       const idParsed = uuidParamSchema.safeParse(req.params.id);
       const recordParsed = uuidParamSchema.safeParse(req.params.recordId);
@@ -699,7 +733,7 @@ export function createApiApp(): express.Express {
         res.status(400).json({ error: 'invalid_id', message: 'Invalid identifier.' });
         return;
       }
-      const client = createUserSupabaseClient(req.accessToken!);
+      const client = getClient(req.accessToken!);
       if (!client) {
         res.status(503).json({ error: 'supabase_not_configured' });
         return;
@@ -718,21 +752,20 @@ export function createApiApp(): express.Express {
     },
   );
 
-  // User-triggered AI research assistance check (honestly reports provider status — never fabricates facts)
-  app.post('/api/books/:id/research/assist', writeLimiter, requireSupabaseAuth, (_req, res) => {
+  app.post('/api/books/:id/research/assist', writeLimiter, auth, (_req, res) => {
     const provider = getTextProviderDescriptor();
     if (!provider.configured) {
       res.status(503).json({
         error: 'provider_not_configured',
         message:
-          'No AI text provider key is configured on the server (GEMINI_API_KEY). Manual research features work without any paid API.',
+          'No AI text provider key is configured on the server (GEMINI_API_KEY). Manual research works without any paid API.',
       });
       return;
     }
-    res.status(501).json({
-      error: 'phase_4_pending',
+    res.status(400).json({
+      error: 'use_writer_module',
       message:
-        'Live AI research drafting is wired to the configurable provider adapter and activates in Phase 4 with explicit cost tracking.',
+        'AI drafting is intentionally gated behind an approved Book Planner outline. Approve your plan in Book Planner and open AI Writer to generate content.',
     });
   });
 
@@ -740,13 +773,13 @@ export function createApiApp(): express.Express {
   // PHASE 3: BOOK PLANNER & SERVER-ENFORCED APPROVAL GATE
   // ===========================================================================
 
-  app.get('/api/books/:id/plan', requireSupabaseAuth, async (req: AuthenticatedRequest, res) => {
+  app.get('/api/books/:id/plan', auth, async (req: AuthenticatedRequest, res) => {
     const idParsed = uuidParamSchema.safeParse(req.params.id);
     if (!idParsed.success) {
       res.status(400).json({ error: 'invalid_id', message: 'Invalid book ID.' });
       return;
     }
-    const client = createUserSupabaseClient(req.accessToken!);
+    const client = getClient(req.accessToken!);
     if (!client) {
       res.status(503).json({ error: 'supabase_not_configured' });
       return;
@@ -769,7 +802,7 @@ export function createApiApp(): express.Express {
     res.json({ plan: plan ?? null, approvals: approvals ?? [] });
   });
 
-  app.put('/api/books/:id/plan', writeLimiter, requireSupabaseAuth, async (req: AuthenticatedRequest, res) => {
+  app.put('/api/books/:id/plan', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
     const idParsed = uuidParamSchema.safeParse(req.params.id);
     if (!idParsed.success) {
       res.status(400).json({ error: 'invalid_id', message: 'Invalid book ID.' });
@@ -784,9 +817,22 @@ export function createApiApp(): express.Express {
       });
       return;
     }
-    const client = createUserSupabaseClient(req.accessToken!);
+    const client = getClient(req.accessToken!);
     if (!client) {
       res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+
+    // Explicitly verify book ownership before modifying plans
+    const { data: ownedBook } = await client
+      .from('books')
+      .select('id')
+      .eq('id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+
+    if (!ownedBook) {
+      res.status(404).json({ error: 'not_found', message: 'Book not found or access denied.' });
       return;
     }
 
@@ -798,10 +844,18 @@ export function createApiApp(): express.Express {
       .maybeSingle();
 
     const significantChange = hasSignificantPlanChanges(existing, parsed.data);
-    const shouldInvalidate =
-      existing && existing.approval_status === 'approved' && significantChange;
+    const shouldInvalidate = Boolean(
+      existing && existing.approval_status === 'approved' && significantChange,
+    );
 
-    const nextRevision = existing ? existing.revision_number + 1 : 1;
+    // Fix: only bump revision_number on initial creation or structural changes so non-structural
+    // note/concept edits never desynchronize approved_revision from revision_number.
+    const nextRevision = !existing
+      ? 1
+      : significantChange
+        ? existing.revision_number + 1
+        : existing.revision_number;
+
     const nextApprovalStatus = shouldInvalidate
       ? 'changes_requiring_reapproval'
       : (existing?.approval_status ?? 'draft');
@@ -844,13 +898,13 @@ export function createApiApp(): express.Express {
       });
     }
 
-    res.json({ plan: saved, invalidatedApproval: Boolean(shouldInvalidate) });
+    res.json({ plan: saved, invalidatedApproval: shouldInvalidate });
   });
 
   app.post(
     '/api/books/:id/plan/approval',
     writeLimiter,
-    requireSupabaseAuth,
+    auth,
     async (req: AuthenticatedRequest, res) => {
       const idParsed = uuidParamSchema.safeParse(req.params.id);
       if (!idParsed.success) {
@@ -862,7 +916,7 @@ export function createApiApp(): express.Express {
         res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
         return;
       }
-      const client = createUserSupabaseClient(req.accessToken!);
+      const client = getClient(req.accessToken!);
       if (!client) {
         res.status(503).json({ error: 'supabase_not_configured' });
         return;
@@ -883,18 +937,29 @@ export function createApiApp(): express.Express {
     },
   );
 
-  // Server-side approval gate check required before Phase 4 AI Writer generation
-  app.get('/api/books/:id/plan/approval-check', requireSupabaseAuth, async (req: AuthenticatedRequest, res) => {
+  app.get('/api/books/:id/plan/approval-check', auth, async (req: AuthenticatedRequest, res) => {
     const idParsed = uuidParamSchema.safeParse(req.params.id);
     if (!idParsed.success) {
       res.status(400).json({ error: 'invalid_id', message: 'Invalid book ID.' });
       return;
     }
-    const client = createUserSupabaseClient(req.accessToken!);
+    const client = getClient(req.accessToken!);
     if (!client) {
       res.status(503).json({ error: 'supabase_not_configured' });
       return;
     }
+    const { data: ownedBook } = await client
+      .from('books')
+      .select('id')
+      .eq('id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+
+    if (!ownedBook) {
+      res.status(404).json({ error: 'not_found', message: 'Book not found or access denied.' });
+      return;
+    }
+
     const { data: plan } = await client
       .from('book_plans')
       .select('approval_status, revision_number, approved_revision, pages')
@@ -903,7 +968,1088 @@ export function createApiApp(): express.Express {
       .maybeSingle();
 
     const gate = evaluatePlanApprovalGate(plan);
-    res.status(gate.allowed ? 200 : 403).json(gate);
+    res.status(gate.allowed ? 200 : 403).json({ bookId: idParsed.data, ...gate });
+  });
+
+  // ===========================================================================
+  // PHASE 4: AI WRITER (SERVER-ENFORCED APPROVAL GATE, SAFETY & CONTINUITY)
+  // ===========================================================================
+
+  app.get('/api/books/:id/writer/overview', auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id', message: 'Invalid book ID.' });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+
+    const { data: book } = await client
+      .from('books')
+      .select('*')
+      .eq('id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+
+    if (!book) {
+      res.status(404).json({ error: 'not_found', message: 'Book not found or access denied.' });
+      return;
+    }
+
+    const [{ data: plan }, { data: drafts }, { data: continuity }, usage] = await Promise.all([
+      client
+        .from('book_plans')
+        .select('*')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle(),
+      client
+        .from('writer_drafts')
+        .select('id, plan_page_id, section_id, version_number, status, is_current_accepted, provenance, word_count, char_count, validation_report, created_at')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .order('version_number', { ascending: false }),
+      client
+        .from('book_continuity')
+        .select('*')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle(),
+      fetchDailyUsage(client, req.user!.id, idParsed.data),
+    ]);
+
+    const gate = evaluatePlanApprovalGate(plan);
+    const provider = getTextProviderDescriptor();
+    const limitStatus = evaluateUsageLimits(usage);
+
+    res.json({
+      book,
+      gate,
+      plan: plan ?? null,
+      drafts: drafts ?? [],
+      continuity: continuity ?? null,
+      provider,
+      usage: { ...usage, ...limitStatus.limits },
+    });
+  });
+
+  app.get('/api/books/:id/writer/continuity', auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id', message: 'Invalid book ID.' });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data: ownedBook } = await client
+      .from('books')
+      .select('id')
+      .eq('id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+
+    if (!ownedBook) {
+      res.status(404).json({ error: 'not_found', message: 'Book not found or access denied.' });
+      return;
+    }
+
+    const { data } = await client
+      .from('book_continuity')
+      .select('*')
+      .eq('book_id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+
+    res.json({ continuity: data ?? null });
+  });
+
+  app.put('/api/books/:id/writer/continuity', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id', message: 'Invalid book ID.' });
+      return;
+    }
+    const parsed = bookContinuitySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'validation_failed',
+        message: 'Invalid continuity bible payload.',
+        issues: parsed.error.flatten().fieldErrors,
+      });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data: ownedBook } = await client
+      .from('books')
+      .select('id')
+      .eq('id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+
+    if (!ownedBook) {
+      res.status(404).json({ error: 'not_found', message: 'Book not found or access denied.' });
+      return;
+    }
+
+    const { data, error } = await client
+      .from('book_continuity')
+      .upsert(
+        {
+          book_id: idParsed.data,
+          user_id: req.user!.id,
+          ...parsed.data,
+        },
+        { onConflict: 'book_id' },
+      )
+      .select('*')
+      .single();
+
+    if (error || !data) {
+      res.status(500).json({ error: 'continuity_save_failed', message: 'Could not save continuity data.' });
+      return;
+    }
+    res.json({ continuity: data });
+  });
+
+  app.get('/api/books/:id/writer/pages/:planPageId/drafts', auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    const pageIdParsed = planPageIdParamSchema.safeParse(req.params.planPageId);
+    if (!idParsed.success || !pageIdParsed.success) {
+      res.status(400).json({ error: 'invalid_id', message: 'Invalid book or page ID.' });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data: ownedBook } = await client
+      .from('books')
+      .select('id')
+      .eq('id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+
+    if (!ownedBook) {
+      res.status(404).json({ error: 'not_found', message: 'Book not found or access denied.' });
+      return;
+    }
+
+    const { data, error } = await client
+      .from('writer_drafts')
+      .select('*')
+      .eq('book_id', idParsed.data)
+      .eq('plan_page_id', pageIdParsed.data)
+      .eq('user_id', req.user!.id)
+      .order('version_number', { ascending: false });
+
+    if (error) {
+      res.status(500).json({ error: 'query_failed', message: 'Could not load draft history.' });
+      return;
+    }
+    res.json({ drafts: data ?? [] });
+  });
+
+  // Manual save / human edit — always creates a NEW immutable version (no destructive overwrite)
+  app.post(
+    '/api/books/:id/writer/pages/:planPageId/drafts',
+    writeLimiter,
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const pageIdParsed = planPageIdParamSchema.safeParse(req.params.planPageId);
+      if (!idParsed.success || !pageIdParsed.success) {
+        res.status(400).json({ error: 'invalid_id', message: 'Invalid book or page ID.' });
+        return;
+      }
+      const parsed = writerManualSaveSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'validation_failed',
+          message: 'Invalid draft content.',
+          issues: parsed.error.flatten().fieldErrors,
+        });
+        return;
+      }
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+
+      const { data: book } = await client
+        .from('books')
+        .select('*')
+        .eq('id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+
+      if (!book) {
+        res.status(404).json({ error: 'not_found', message: 'Book not found or access denied.' });
+        return;
+      }
+
+      const { data: plan } = await client
+        .from('book_plans')
+        .select('*')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+
+      const planPages: PlanPageSnapshot[] = Array.isArray(plan?.pages) ? plan.pages : [];
+      const planPage = planPages.find((p) => p.id === pageIdParsed.data);
+      if (!planPage) {
+        res.status(404).json({
+          error: 'plan_page_not_found',
+          message: 'This page does not belong to the book’s plan.',
+        });
+        return;
+      }
+
+      const { data: existingDrafts } = await client
+        .from('writer_drafts')
+        .select('id, version_number, provenance')
+        .eq('book_id', idParsed.data)
+        .eq('plan_page_id', pageIdParsed.data)
+        .eq('user_id', req.user!.id)
+        .order('version_number', { ascending: false })
+        .limit(1);
+
+      const latest = Array.isArray(existingDrafts) && existingDrafts.length > 0 ? existingDrafts[0] : null;
+      const nextVersion = latest ? latest.version_number + 1 : 1;
+
+      const resolvedProvenance =
+        parsed.data.provenance ??
+        (latest && (latest.provenance === 'ai_generated' || latest.provenance === 'ai_assisted')
+          ? 'human_edited'
+          : 'human_created');
+
+      const metrics = computeReadingMetrics(parsed.data.structured_content);
+      const validationReport = validateChildrenContent(parsed.data.structured_content, {
+        targetAgeGroup: book.target_age_group,
+        targetDensity: planPage.density,
+        requiresAnswerKey: planPage.requires_answer_key,
+        learningObjectiveTitle: planPage.learning_objective_id ?? undefined,
+        pagePurpose: planPage.purpose,
+        activityType: planPage.activity_type,
+        bookFormat: book.book_format,
+        interiorType: book.interior_type,
+        isAiGenerated: false,
+      });
+
+      const { data: created, error } = await client
+        .from('writer_drafts')
+        .insert({
+          book_id: idParsed.data,
+          user_id: req.user!.id,
+          plan_page_id: pageIdParsed.data,
+          section_id: parsed.data.section_id ?? planPage.section_id ?? null,
+          version_number: nextVersion,
+          parent_draft_id: parsed.data.parent_draft_id ?? latest?.id ?? null,
+          plan_revision: plan?.revision_number ?? null,
+          action_type: 'manual',
+          status: 'draft',
+          is_current_accepted: false,
+          provenance: resolvedProvenance,
+          tone: parsed.data.tone,
+          instructions_used: parsed.data.instructions_used,
+          structured_content: parsed.data.structured_content,
+          plain_text_summary: flattenWriterContentToText(parsed.data.structured_content).slice(0, 500),
+          word_count: metrics.wordCount,
+          char_count: metrics.charCount,
+          reading_metrics: metrics,
+          validation_report: validationReport,
+        })
+        .select('*')
+        .single();
+
+      if (error || !created) {
+        res.status(500).json({ error: 'draft_save_failed', message: 'Could not save draft.' });
+        return;
+      }
+
+      res.status(201).json({ draft: created });
+    },
+  );
+
+  // MANDATORY SERVER-ENFORCED AI GENERATION ENDPOINT
+  app.post(
+    '/api/books/:id/writer/pages/:planPageId/generate',
+    aiGenerationLimiter,
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const pageIdParsed = planPageIdParamSchema.safeParse(req.params.planPageId);
+      if (!idParsed.success || !pageIdParsed.success) {
+        res.status(400).json({ error: 'invalid_id', message: 'Invalid book or page ID.' });
+        return;
+      }
+
+      const parsed = writerGenerateRequestSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'validation_failed',
+          message: 'Invalid generation request parameters.',
+          issues: parsed.error.flatten().fieldErrors,
+        });
+        return;
+      }
+
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+
+      // 1. Verify authenticated user owns the book
+      const { data: book } = await client
+        .from('books')
+        .select('*')
+        .eq('id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+
+      if (!book) {
+        res.status(404).json({ error: 'not_found', message: 'Book not found or access denied.' });
+        return;
+      }
+
+      // 2. Independently verify approved plan & page/section membership server-side
+      const { data: plan } = await client
+        .from('book_plans')
+        .select('*')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+
+      const access = verifyPageBelongsToApprovedPlan(
+        plan as BookPlanForGate | null,
+        pageIdParsed.data,
+        parsed.data.section_id,
+      );
+      if (!access.ok) {
+        res.status(access.statusCode).json({
+          error: access.error,
+          message: access.message,
+          requiresBookPlannerApproval: access.error === 'plan_approval_required',
+        });
+        return;
+      }
+
+      // 3. Enforce per-user, per-book, and daily spending caps
+      const usage = await fetchDailyUsage(client, req.user!.id, idParsed.data);
+      const limitCheck = evaluateUsageLimits(usage);
+      if (!limitCheck.allowed) {
+        res.status(429).json({
+          error: limitCheck.error,
+          message: limitCheck.message,
+          usage: { ...usage, ...limitCheck.limits },
+        });
+        return;
+      }
+
+      // 4. Verify AI provider is configured before doing work
+      const adapter = getTextProvider();
+      if (!adapter.isConfigured()) {
+        res.status(503).json({
+          error: 'provider_not_configured',
+          message:
+            'No server-side AI text provider key (GEMINI_API_KEY) is configured. You can still write and edit pages manually.',
+        });
+        return;
+      }
+
+      // 5. Load continuity bible, optional source draft, and sibling text for repetition checks
+      const [{ data: continuityRow }, { data: existingDrafts }, { data: siblingDrafts }] =
+        await Promise.all([
+          client
+            .from('book_continuity')
+            .select('*')
+            .eq('book_id', idParsed.data)
+            .eq('user_id', req.user!.id)
+            .maybeSingle(),
+          client
+            .from('writer_drafts')
+            .select('*')
+            .eq('book_id', idParsed.data)
+            .eq('plan_page_id', pageIdParsed.data)
+            .eq('user_id', req.user!.id)
+            .order('version_number', { ascending: false })
+            .limit(10),
+          client
+            .from('writer_drafts')
+            .select('plan_page_id, plain_text_summary')
+            .eq('book_id', idParsed.data)
+            .eq('user_id', req.user!.id)
+            .eq('is_current_accepted', true)
+            .neq('plan_page_id', pageIdParsed.data)
+            .limit(40),
+        ]);
+
+      const pageDrafts = Array.isArray(existingDrafts) ? existingDrafts : [];
+      const latestDraft = pageDrafts[0] ?? null;
+      const sourceDraft = parsed.data.source_draft_id
+        ? pageDrafts.find((d: { id: string }) => d.id === parsed.data.source_draft_id) ?? null
+        : latestDraft;
+
+      let existingContent: WriterPageContent | null = null;
+      if (sourceDraft && parsed.data.action !== 'generate' && parsed.data.action !== 'regenerate') {
+        const parsedExisting = writerPageContentSchema.safeParse(sourceDraft.structured_content);
+        if (parsedExisting.success) existingContent = parsedExisting.data;
+      }
+
+      const planPages: PlanPageSnapshot[] = Array.isArray(plan?.pages) ? plan.pages : [];
+      const pageIndex = planPages.findIndex((p) => p.id === access.page.id);
+      const otherPageActivities = pageIndex > 0
+        ? planPages.slice(Math.max(0, pageIndex - 2), pageIndex).map((p) => p.activity_type)
+        : [];
+      const otherPagesText = (Array.isArray(siblingDrafts) ? siblingDrafts : [])
+        .map((s: { plain_text_summary?: string }) => s.plain_text_summary ?? '')
+        .filter(Boolean);
+
+      // 6. Execute generation + safety check + immutable ledger logging
+      try {
+        const result = await runPageGeneration({
+          adapter,
+          book,
+          planConcept: plan?.concept ?? undefined,
+          page: access.page,
+          section: access.section,
+          objectives: access.objectives,
+          continuity: (continuityRow as BookContinuity | null) ?? null,
+          action: parsed.data.action,
+          tone: parsed.data.tone,
+          customInstructions: parsed.data.custom_instructions,
+          vocabularyLimit: parsed.data.vocabulary_limit,
+          targetWordCount: parsed.data.target_word_count,
+          existingContent,
+          otherPagesText,
+          otherPageActivities,
+        });
+
+        const { data: genRow } = await client
+          .from('ai_generations')
+          .insert({
+            user_id: req.user!.id,
+            book_id: idParsed.data,
+            task_type: 'page_writing',
+            action_type: parsed.data.action,
+            plan_page_id: access.page.id,
+            section_id: access.page.section_id || null,
+            plan_revision: plan?.revision_number ?? null,
+            provider: result.generation.provider,
+            model_name: result.generation.model,
+            prompt_summary: `Page ${access.page.page_number} (${parsed.data.action}, tone: ${parsed.data.tone})`,
+            input_tokens: result.generation.inputTokens,
+            output_tokens: result.generation.outputTokens,
+            estimated_input_tokens: result.generation.estimatedInputTokens,
+            estimated_output_tokens: result.generation.estimatedOutputTokens,
+            estimated_cost_usd: result.estimatedCostUsd,
+            duration_ms: result.generation.durationMs,
+            safety_status: result.validationReport.status,
+            status: 'completed',
+            output_metadata: {
+              word_count: result.readingMetrics.wordCount,
+              error_count: result.validationReport.errorCount,
+              warning_count: result.validationReport.warningCount,
+            },
+          })
+          .select('*')
+          .single();
+
+        const nextVersion = latestDraft ? latestDraft.version_number + 1 : 1;
+        const { data: savedDraft, error: draftErr } = await client
+          .from('writer_drafts')
+          .insert({
+            book_id: idParsed.data,
+            user_id: req.user!.id,
+            plan_page_id: access.page.id,
+            section_id: access.page.section_id || null,
+            version_number: nextVersion,
+            parent_draft_id: sourceDraft?.id ?? null,
+            generation_id: genRow?.id ?? null,
+            plan_revision: plan?.revision_number ?? null,
+            action_type: parsed.data.action,
+            status: 'draft',
+            is_current_accepted: false,
+            provenance: parsed.data.action === 'generate' || parsed.data.action === 'regenerate' || parsed.data.action === 'alternative'
+              ? 'ai_generated'
+              : 'ai_assisted',
+            tone: parsed.data.tone,
+            instructions_used: parsed.data.custom_instructions,
+            structured_content: result.generation.content,
+            plain_text_summary: result.plainTextSummary,
+            word_count: result.readingMetrics.wordCount,
+            char_count: result.readingMetrics.charCount,
+            reading_metrics: result.readingMetrics,
+            validation_report: result.validationReport,
+          })
+          .select('*')
+          .single();
+
+        if (draftErr || !savedDraft) {
+          res.status(500).json({ error: 'draft_save_failed', message: 'Generated draft could not be saved.' });
+          return;
+        }
+
+        res.status(201).json({
+          draft: savedDraft,
+          generation: genRow ?? null,
+          validationReport: result.validationReport,
+        });
+      } catch (err) {
+        const providerErr =
+          err instanceof WriterProviderError
+            ? err
+            : new WriterProviderError(
+                'provider_unavailable',
+                'The AI text provider encountered an unexpected error.',
+                502,
+              );
+
+        // Log failed generation attempt immutably without exposing secrets
+        await client.from('ai_generations').insert({
+          user_id: req.user!.id,
+          book_id: idParsed.data,
+          task_type: 'page_writing',
+          action_type: parsed.data.action,
+          plan_page_id: access.page.id,
+          section_id: access.page.section_id || null,
+          plan_revision: plan?.revision_number ?? null,
+          provider: adapter.name,
+          model_name: adapter.model,
+          prompt_summary: `Failed: Page ${access.page.page_number} (${parsed.data.action})`,
+          safety_status: 'pending',
+          status: 'failed',
+          error_code: providerErr.code,
+          error_message: providerErr.message,
+        });
+
+        res.status(providerErr.statusCode).json({
+          error: providerErr.code,
+          message: providerErr.message,
+        });
+      }
+    },
+  );
+
+  // Controlled section-level sequential drafting (never bypasses approval gate or usage limits)
+  app.post(
+    '/api/books/:id/writer/sections/:sectionId/generate',
+    aiGenerationLimiter,
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const sectionParsed = planPageIdParamSchema.safeParse(req.params.sectionId);
+      if (!idParsed.success || !sectionParsed.success) {
+        res.status(400).json({ error: 'invalid_id', message: 'Invalid book or section ID.' });
+        return;
+      }
+      const parsed = writerSectionGenerateRequestSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
+        return;
+      }
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+
+      const { data: book } = await client
+        .from('books')
+        .select('*')
+        .eq('id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+
+      if (!book) {
+        res.status(404).json({ error: 'not_found', message: 'Book not found or access denied.' });
+        return;
+      }
+
+      const { data: plan } = await client
+        .from('book_plans')
+        .select('*')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+
+      const gate = evaluatePlanApprovalGate(plan);
+      if (!gate.allowed || !plan) {
+        res.status(403).json({
+          error: 'plan_approval_required',
+          message: gate.reason,
+          requiresBookPlannerApproval: true,
+        });
+        return;
+      }
+
+      const sections = Array.isArray(plan.sections) ? plan.sections : [];
+      const section = sections.find((s: { id: string }) => s.id === sectionParsed.data);
+      if (!section) {
+        res.status(404).json({
+          error: 'section_not_found',
+          message: 'Section does not belong to this book’s approved plan.',
+        });
+        return;
+      }
+
+      const adapter = getTextProvider();
+      if (!adapter.isConfigured()) {
+        res.status(503).json({
+          error: 'provider_not_configured',
+          message: 'No server-side AI text provider key (GEMINI_API_KEY) is configured.',
+        });
+        return;
+      }
+
+      const pagesInSection: PlanPageSnapshot[] = (Array.isArray(plan.pages) ? plan.pages : []).filter(
+        (p: PlanPageSnapshot) => p.section_id === section.id,
+      );
+
+      const { data: acceptedRows } = await client
+        .from('writer_drafts')
+        .select('plan_page_id')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .eq('is_current_accepted', true);
+
+      const acceptedSet = new Set(
+        (Array.isArray(acceptedRows) ? acceptedRows : []).map((r: { plan_page_id: string }) => r.plan_page_id),
+      );
+
+      const queue = pagesInSection
+        .filter((p) => (parsed.data.skip_accepted ? !acceptedSet.has(p.id) : true))
+        .slice(0, parsed.data.max_pages);
+
+      const { data: continuityRow } = await client
+        .from('book_continuity')
+        .select('*')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+
+      const results: { planPageId: string; ok: boolean; draftId?: string; error?: string }[] = [];
+      for (const page of queue) {
+        const usage = await fetchDailyUsage(client, req.user!.id, idParsed.data);
+        const limitCheck = evaluateUsageLimits(usage);
+        if (!limitCheck.allowed) {
+          results.push({ planPageId: page.id, ok: false, error: limitCheck.message });
+          break;
+        }
+        try {
+          const out = await runPageGeneration({
+            adapter,
+            book,
+            planConcept: plan.concept ?? undefined,
+            page,
+            section,
+            objectives: Array.isArray(plan.objectives) ? plan.objectives : [],
+            continuity: (continuityRow as BookContinuity | null) ?? null,
+            action: 'generate',
+            tone: parsed.data.tone,
+            customInstructions: parsed.data.custom_instructions,
+          });
+          const { data: existingMax } = await client
+            .from('writer_drafts')
+            .select('version_number')
+            .eq('book_id', idParsed.data)
+            .eq('plan_page_id', page.id)
+            .eq('user_id', req.user!.id)
+            .order('version_number', { ascending: false })
+            .limit(1);
+          const nextVer =
+            Array.isArray(existingMax) && existingMax[0]?.version_number
+              ? existingMax[0].version_number + 1
+              : 1;
+
+          const { data: genRow } = await client
+            .from('ai_generations')
+            .insert({
+              user_id: req.user!.id,
+              book_id: idParsed.data,
+              task_type: 'section_batch_writing',
+              action_type: 'generate',
+              plan_page_id: page.id,
+              section_id: section.id,
+              plan_revision: plan.revision_number,
+              provider: out.generation.provider,
+              model_name: out.generation.model,
+              prompt_summary: `Section "${section.title}" · Page ${page.page_number}`,
+              input_tokens: out.generation.inputTokens,
+              output_tokens: out.generation.outputTokens,
+              estimated_input_tokens: out.generation.estimatedInputTokens,
+              estimated_output_tokens: out.generation.estimatedOutputTokens,
+              estimated_cost_usd: out.estimatedCostUsd,
+              duration_ms: out.generation.durationMs,
+              safety_status: out.validationReport.status,
+              status: 'completed',
+            })
+            .select('id')
+            .single();
+
+          const { data: savedDraft } = await client
+            .from('writer_drafts')
+            .insert({
+              book_id: idParsed.data,
+              user_id: req.user!.id,
+              plan_page_id: page.id,
+              section_id: section.id,
+              version_number: nextVer,
+              generation_id: genRow?.id ?? null,
+              plan_revision: plan.revision_number,
+              action_type: 'generate',
+              status: 'draft',
+              is_current_accepted: false,
+              provenance: 'ai_generated',
+              tone: parsed.data.tone,
+              instructions_used: parsed.data.custom_instructions,
+              structured_content: out.generation.content,
+              plain_text_summary: out.plainTextSummary,
+              word_count: out.readingMetrics.wordCount,
+              char_count: out.readingMetrics.charCount,
+              reading_metrics: out.readingMetrics,
+              validation_report: out.validationReport,
+            })
+            .select('id')
+            .single();
+
+          results.push({ planPageId: page.id, ok: true, draftId: savedDraft?.id });
+        } catch (err) {
+          const message =
+            err instanceof WriterProviderError
+              ? err.message
+              : 'Generation failed for this page.';
+          results.push({ planPageId: page.id, ok: false, error: message });
+        }
+      }
+
+      res.json({ processed: results.length, results });
+    },
+  );
+
+  // Accept, Reject, or mark In Review — Accept atomically syncs to Page Designer (book_pages + page_elements)
+  app.post(
+    '/api/books/:id/writer/drafts/:draftId/status',
+    writeLimiter,
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const draftParsed = uuidParamSchema.safeParse(req.params.draftId);
+      if (!idParsed.success || !draftParsed.success) {
+        res.status(400).json({ error: 'invalid_id', message: 'Invalid book or draft ID.' });
+        return;
+      }
+      const parsed = writerDraftStatusActionSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
+        return;
+      }
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+
+      const { data: book } = await client
+        .from('books')
+        .select('*')
+        .eq('id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+
+      if (!book) {
+        res.status(404).json({ error: 'not_found', message: 'Book not found or access denied.' });
+        return;
+      }
+
+      const { data: draft } = await client
+        .from('writer_drafts')
+        .select('*')
+        .eq('id', draftParsed.data)
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+
+      if (!draft) {
+        res.status(404).json({ error: 'not_found', message: 'Draft not found or access denied.' });
+        return;
+      }
+
+      if (parsed.data.action !== 'accept') {
+        const nextStatus = parsed.data.action === 'reject' ? 'rejected' : 'in_review';
+        const { data: updated, error } = await client
+          .from('writer_drafts')
+          .update({ status: nextStatus, is_current_accepted: false })
+          .eq('id', draft.id)
+          .eq('book_id', idParsed.data)
+          .eq('user_id', req.user!.id)
+          .select('*')
+          .single();
+        if (error || !updated) {
+          res.status(500).json({ error: 'update_failed', message: 'Could not update draft status.' });
+          return;
+        }
+        res.json({ draft: updated });
+        return;
+      }
+
+      // Hard safety errors always block acceptance until resolved manually
+      if ((draft.validation_report?.errorCount ?? 0) > 0) {
+        res.status(422).json({
+          error: 'safety_validation_failed',
+          message:
+            'This draft contains unresolved hard safety or quality errors. Edit manually to fix them before accepting.',
+          validationReport: draft.validation_report,
+        });
+        return;
+      }
+
+      const { data: plan } = await client
+        .from('book_plans')
+        .select('sections, pages, objectives')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+
+      const planPage = (Array.isArray(plan?.pages) ? plan.pages : []).find(
+        (p: PlanPageSnapshot) => p.id === draft.plan_page_id,
+      );
+      const section = (Array.isArray(plan?.sections) ? plan.sections : []).find(
+        (s: { id: string; title: string }) => s.id === (planPage?.section_id ?? draft.section_id),
+      );
+      const linkedObj = planPage?.learning_objective_id
+        ? (Array.isArray(plan?.objectives) ? plan.objectives : []).find(
+            (o: { id: string; title: string }) => o.id === planPage.learning_objective_id,
+          )
+        : undefined;
+
+      const contentParsed = writerPageContentSchema.safeParse(draft.structured_content);
+      if (!contentParsed.success) {
+        res.status(422).json({
+          error: 'invalid_content',
+          message: 'Draft structured content is malformed and cannot be synced to Page Designer.',
+        });
+        return;
+      }
+
+      const marginIn = getGutterMarginIn(book.target_page_count);
+      const elements = convertWriterContentToPageElements(
+        contentParsed.data,
+        book.trim_size,
+        Math.max(0.5, marginIn),
+      );
+
+      const { data: rpcResult, error: rpcError } = await client.rpc('accept_writer_draft_to_page', {
+        p_book_id: idParsed.data,
+        p_draft_id: draft.id,
+        p_page_number: planPage?.page_number ?? 1,
+        p_section_title: section?.title ?? '',
+        p_page_title: contentParsed.data.heading || planPage?.title || 'Untitled Page',
+        p_page_type: planPage?.activity_type ?? 'activity',
+        p_difficulty_level: planPage?.difficulty ?? 'beginner',
+        p_learning_objective: linkedObj?.title ?? '',
+        p_elements: elements,
+      });
+
+      if (rpcError || !rpcResult) {
+        res.status(500).json({
+          error: 'accept_failed',
+          message: 'Could not accept draft and sync to Page Designer.',
+        });
+        return;
+      }
+
+      res.json(rpcResult);
+    },
+  );
+
+  // Non-destructive restore: creates a NEW draft version copied from an older version
+  app.post(
+    '/api/books/:id/writer/drafts/:draftId/restore',
+    writeLimiter,
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const draftParsed = uuidParamSchema.safeParse(req.params.draftId);
+      if (!idParsed.success || !draftParsed.success) {
+        res.status(400).json({ error: 'invalid_id', message: 'Invalid book or draft ID.' });
+        return;
+      }
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+      const { data: target } = await client
+        .from('writer_drafts')
+        .select('*')
+        .eq('id', draftParsed.data)
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+
+      if (!target) {
+        res.status(404).json({ error: 'not_found', message: 'Draft version not found.' });
+        return;
+      }
+
+      const { data: latestRows } = await client
+        .from('writer_drafts')
+        .select('version_number')
+        .eq('book_id', idParsed.data)
+        .eq('plan_page_id', target.plan_page_id)
+        .eq('user_id', req.user!.id)
+        .order('version_number', { ascending: false })
+        .limit(1);
+
+      const nextVer =
+        Array.isArray(latestRows) && latestRows[0]?.version_number
+          ? latestRows[0].version_number + 1
+          : 1;
+
+      const { data: restored, error } = await client
+        .from('writer_drafts')
+        .insert({
+          book_id: idParsed.data,
+          user_id: req.user!.id,
+          plan_page_id: target.plan_page_id,
+          section_id: target.section_id,
+          version_number: nextVer,
+          parent_draft_id: target.id,
+          plan_revision: target.plan_revision,
+          action_type: 'restore',
+          status: 'draft',
+          is_current_accepted: false,
+          provenance: target.provenance,
+          tone: target.tone,
+          instructions_used: `Restored from v${target.version_number}`,
+          structured_content: target.structured_content,
+          plain_text_summary: target.plain_text_summary,
+          word_count: target.word_count,
+          char_count: target.char_count,
+          reading_metrics: target.reading_metrics,
+          validation_report: target.validation_report,
+        })
+        .select('*')
+        .single();
+
+      if (error || !restored) {
+        res.status(500).json({ error: 'restore_failed', message: 'Could not restore draft version.' });
+        return;
+      }
+      res.status(201).json({ draft: restored });
+    },
+  );
+
+  // Usage & generation audit ledger
+  app.get('/api/books/:id/writer/usage', auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id', message: 'Invalid book ID.' });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data: ownedBook } = await client
+      .from('books')
+      .select('id')
+      .eq('id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+
+    if (!ownedBook) {
+      res.status(404).json({ error: 'not_found', message: 'Book not found or access denied.' });
+      return;
+    }
+
+    const [usage, { data: history }] = await Promise.all([
+      fetchDailyUsage(client, req.user!.id, idParsed.data),
+      client
+        .from('ai_generations')
+        .select('*')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .order('created_at', { ascending: false })
+        .limit(50),
+    ]);
+
+    const limitStatus = evaluateUsageLimits(usage);
+    res.json({
+      usage: { ...usage, ...limitStatus.limits },
+      provider: getTextProviderDescriptor(),
+      history: history ?? [],
+    });
+  });
+
+  // Standalone safety & quality validator endpoint
+  app.post('/api/books/:id/writer/validate', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id', message: 'Invalid book ID.' });
+      return;
+    }
+    const parsed = writerValidateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data: book } = await client
+      .from('books')
+      .select('*')
+      .eq('id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+
+    if (!book) {
+      res.status(404).json({ error: 'not_found', message: 'Book not found or access denied.' });
+      return;
+    }
+
+    const { data: plan } = await client
+      .from('book_plans')
+      .select('pages, objectives')
+      .eq('book_id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+
+    const planPage = parsed.data.plan_page_id
+      ? (Array.isArray(plan?.pages) ? plan.pages : []).find(
+          (p: PlanPageSnapshot) => p.id === parsed.data.plan_page_id,
+        )
+      : undefined;
+
+    const report = validateChildrenContent(parsed.data.structured_content, {
+      targetAgeGroup: book.target_age_group,
+      targetDensity: planPage?.density,
+      requiresAnswerKey: planPage?.requires_answer_key,
+      learningObjectiveTitle: planPage?.learning_objective_id ?? undefined,
+      pagePurpose: planPage?.purpose,
+      activityType: planPage?.activity_type,
+      bookFormat: book.book_format,
+      interiorType: book.interior_type,
+      isAiGenerated: false,
+    });
+    res.json({ report });
   });
 
   app.use('/api', (_req, res) => {

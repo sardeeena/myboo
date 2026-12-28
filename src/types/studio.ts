@@ -139,6 +139,13 @@ export interface ServerConfigStatus {
       model: string;
       configured: boolean;
       costNotice: string;
+      pricingConfigured?: boolean;
+      limits?: {
+        maxGenerationsPerUserDay: number;
+        maxGenerationsPerBookDay: number;
+        maxDailyCostUsd: number;
+        requestTimeoutMs: number;
+      };
     };
     image: {
       provider: string;
@@ -218,15 +225,15 @@ export const NAV_MODULES: NavModuleMeta[] = [
     label: 'AI Writer',
     group: 'workflow',
     phase: 4,
-    status: 'planned',
+    status: 'active',
     summary:
       'Dedicated drafting space for age-appropriate stories, instructions, exercises, and answer keys using a swappable AI provider adapter.',
-    tables: ['ai_generations', 'book_pages', 'page_elements'],
+    tables: ['ai_generations', 'writer_drafts', 'book_continuity', 'book_pages', 'page_elements'],
     capabilities: [
-      'Draft instructions, stories, worksheets, questions, and answer keys',
-      'Manual generation triggers with usage and cost ledger tracking',
-      'Approval locks so regeneration never overwrites approved copy',
-      'Provenance tracking (human-created, human-edited, AI-assisted, AI-generated)',
+      'Server-enforced Book Planner approval gate prior to AI generation',
+      'Versioned non-destructive drafts with human edit provenance tracking',
+      'Continuity Bible for characters, locations, vocabulary, and style notes',
+      'Children’s content safety validation and direct sync to Page Designer elements',
     ],
   },
   {

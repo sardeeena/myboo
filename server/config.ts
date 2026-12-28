@@ -1,5 +1,14 @@
 import 'dotenv/config';
 
+const DEPRECATED_GEMINI_MODELS = new Set([
+  'gemini-1.5-flash',
+  'gemini-1.5-pro',
+  'gemini-pro',
+  'gemini-2.0-flash',
+  'gemini-2.0-pro',
+  'gemini-2.0-flash-thinking',
+]);
+
 export interface ServerConfig {
   port: number;
   nodeEnv: string;
@@ -14,10 +23,36 @@ export interface ServerConfig {
   aiTextModel: string;
   aiImageProvider: string;
   aiImageApiKey: string;
+  aiMaxGenerationsPerUserDay: number;
+  aiMaxGenerationsPerBookDay: number;
+  aiMaxDailyCostUsd: number;
+  aiInputCostPer1kUsd: number | null;
+  aiOutputCostPer1kUsd: number | null;
+  aiRequestTimeoutMs: number;
+}
+
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+
+function parseOptionalRate(raw: string | undefined): number | null {
+  if (!raw || raw.trim() === '') return null;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+export function resolveSafeTextModel(raw: string | undefined): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed || DEPRECATED_GEMINI_MODELS.has(trimmed)) {
+    return 'gemini-helium';
+  }
+  return trimmed;
 }
 
 export function getServerConfig(): ServerConfig {
   const portRaw = Number(process.env.PORT ?? 3000);
+  const maxCostRaw = Number(process.env.AI_MAX_DAILY_COST_USD ?? 5);
   return {
     port: Number.isFinite(portRaw) && portRaw > 0 ? portRaw : 3000,
     nodeEnv: process.env.NODE_ENV ?? 'development',
@@ -28,10 +63,16 @@ export function getServerConfig(): ServerConfig {
     assetsBucket: process.env.SUPABASE_ASSETS_BUCKET || 'book-assets',
     exportsBucket: process.env.SUPABASE_EXPORTS_BUCKET || 'book-exports',
     geminiApiKey: process.env.GEMINI_API_KEY || '',
-    aiTextProvider: process.env.AI_TEXT_PROVIDER || 'gemini',
-    aiTextModel: process.env.AI_TEXT_MODEL || 'gemini-2.5-flash',
-    aiImageProvider: process.env.AI_IMAGE_PROVIDER || 'unconfigured',
+    aiTextProvider: (process.env.AI_TEXT_PROVIDER || 'gemini').toLowerCase(),
+    aiTextModel: resolveSafeTextModel(process.env.AI_TEXT_MODEL),
+    aiImageProvider: (process.env.AI_IMAGE_PROVIDER || 'unconfigured').toLowerCase(),
     aiImageApiKey: process.env.AI_IMAGE_API_KEY || '',
+    aiMaxGenerationsPerUserDay: parsePositiveInt(process.env.AI_MAX_GENERATIONS_PER_USER_DAY, 120),
+    aiMaxGenerationsPerBookDay: parsePositiveInt(process.env.AI_MAX_GENERATIONS_PER_BOOK_DAY, 50),
+    aiMaxDailyCostUsd: Number.isFinite(maxCostRaw) && maxCostRaw >= 0 ? maxCostRaw : 5,
+    aiInputCostPer1kUsd: parseOptionalRate(process.env.AI_INPUT_COST_PER_1K_USD),
+    aiOutputCostPer1kUsd: parseOptionalRate(process.env.AI_OUTPUT_COST_PER_1K_USD),
+    aiRequestTimeoutMs: parsePositiveInt(process.env.AI_REQUEST_TIMEOUT_MS, 45000),
   };
 }
 
@@ -63,6 +104,12 @@ export interface PublicStatusPayload {
       model: string;
       configured: boolean;
       costNotice: string;
+      limits: {
+        maxGenerationsPerUserDay: number;
+        maxGenerationsPerBookDay: number;
+        maxDailyCostUsd: number;
+        pricingConfigured: boolean;
+      };
     };
     image: {
       provider: string;
@@ -81,6 +128,8 @@ export function buildPublicStatus(cfg: ServerConfig): PublicStatusPayload {
   const hasUrl = isValidSupabaseUrl(cfg.supabaseUrl);
   const hasAnonKey = Boolean(cfg.supabaseAnonKey && cfg.supabaseAnonKey.trim().length > 10);
   const configured = hasUrl && hasAnonKey;
+  const pricingConfigured =
+    cfg.aiInputCostPer1kUsd !== null && cfg.aiOutputCostPer1kUsd !== null;
 
   return {
     mode: configured ? 'supabase' : 'local_dev',
@@ -101,7 +150,13 @@ export function buildPublicStatus(cfg: ServerConfig): PublicStatusPayload {
         model: cfg.aiTextModel,
         configured: cfg.aiTextProvider === 'gemini' ? Boolean(cfg.geminiApiKey) : false,
         costNotice:
-          'Text generation runs on the server and may incur provider API usage charges once enabled in Phase 4.',
+          'Text generation runs server-side via the configured AI provider and may incur API billing charges according to your provider plan.',
+        limits: {
+          maxGenerationsPerUserDay: cfg.aiMaxGenerationsPerUserDay,
+          maxGenerationsPerBookDay: cfg.aiMaxGenerationsPerBookDay,
+          maxDailyCostUsd: cfg.aiMaxDailyCostUsd,
+          pricingConfigured,
+        },
       },
       image: {
         provider: cfg.aiImageProvider,

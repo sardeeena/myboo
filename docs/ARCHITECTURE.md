@@ -21,16 +21,21 @@ Workflow stages: **Research → Plan → Write → Illustrate → Design → Val
 - **Phase 3 — Research Lab & Book Planner**:
   - `src/modules/ResearchLabView.tsx`: 8 categories, explicit provenance (`sourced_fact`, `user_provided`, `ai_estimate`, `ai_suggestion`), collections, structured competitor comparison table, citation URL validation, honest AI assist trigger, Markdown/JSON export.
   - `src/modules/BookPlannerView.tsx`: Concept, Learning Objectives, Sections with page allocations, Activity Mix & KDP consistency summary, Page-by-Page Outline (CRUD, reorder, duplicate, bulk edit, auto-renumbering), and server-enforced **AI Writer Approval Gate** (`GET /api/books/:id/plan/approval-check`).
+- **Phase 4 — AI Writer**:
+  - `server/providers.ts`: Provider-independent `TextProviderAdapter` with `GeminiTextProviderAdapter` using `@google/genai` `ai.interactions.create` (`store: false`, structured JSON schema, default `gemini-helium` with deprecated-model guard).
+  - `shared/writerSchemas.ts` & `shared/contentSafety.ts`: Shared Zod schemas, Flesch-Kincaid reading metrics, children's content safety validator (hard errors block acceptance; honest human-review / fact-check disclaimers), and deterministic KDP-margin-aware `convertWriterContentToPageElements`.
+  - `server/writerService.ts` & `src/modules/AIWriterView.tsx`: Server-enforced approval gate, page/section membership verification, Continuity Bible prompt injection, immutable versioned drafts (`writer_drafts`), controlled sequential section batching (max 5 pages), usage/spending/rate limits, and atomic `accept_writer_draft_to_page` sync into `book_pages` + `page_elements`.
 
 ## Migrations
 
 1. `supabase/migrations/0001_initial_schema.sql` — initial normalized schema, triggers, RLS, storage buckets.
 2. `supabase/migrations/0002_hardening_and_phase2.sql` — cross-user FKs, archive status preservation, atomic RPCs, activities.
 3. `supabase/migrations/0003_integrity_storage_and_phase3.sql` — cross-book composite FKs, `owns_book_storage_path`, atomic `update_book_with_project`, immutable v2 `project_versions`, `research_collections`, extended `research_records`, `book_plans`, `book_plan_approvals`, and `transition_book_plan_approval`.
+4. `supabase/migrations/0004_phase4_ai_writer.sql` — `book_pages.plan_page_id`, extended append-only `ai_generations` ledger, `book_continuity`, immutable `writer_drafts`, and atomic `accept_writer_draft_to_page` RPC.
 
 ## Security Model
 
 1. **Secrets**: `SUPABASE_SERVICE_ROLE_KEY`, `GEMINI_API_KEY`, and `AI_IMAGE_API_KEY` stay strictly server-side via `process.env`. Only `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` are exposed to the browser.
 2. **Express-Routed Cloud Writes**: Authenticated cloud mutations route through `/api/*` with Bearer JWT verification, shared Zod validation, origin-scoped CORS, and rate limiting before invoking `SECURITY INVOKER` Postgres RPCs.
-3. **Database & Storage Isolation**: All 18 public tables enforce owner-scoped RLS and composite FKs. Private Storage buckets (`book-assets`, `book-exports`) validate both `{auth.uid()}` and `{book_id}` ownership via `public.owns_book_storage_path(name)`.
+3. **Database & Storage Isolation**: All 20 public tables enforce owner-scoped RLS and composite FKs. Private Storage buckets (`book-assets`, `book-exports`) validate both `{auth.uid()}` and `{book_id}` ownership via `public.owns_book_storage_path(name)`.
 4. **Honest Local Development Mode**: When Supabase credentials are absent, data stays in browser `localStorage` with clear labeling so users never mistake local testing for cloud sync.

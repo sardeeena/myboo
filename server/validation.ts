@@ -27,3 +27,20 @@ export {
   uuidParamSchema,
   versionKindEnum,
 } from '../shared/bookSchemas.ts';
+
+export {
+  bookContinuitySchema,
+  contentBlockTypeEnum,
+  contentProvenanceEnum,
+  writerActionEnum,
+  writerContentBlockSchema,
+  writerDraftActionEnum,
+  writerDraftStatusActionSchema,
+  writerDraftStatusEnum,
+  writerGenerateRequestSchema,
+  writerManualSaveSchema,
+  writerPageContentSchema,
+  writerSectionGenerateRequestSchema,
+  writerToneEnum,
+  writerValidateSchema,
+} from '../shared/writerSchemas.ts';
