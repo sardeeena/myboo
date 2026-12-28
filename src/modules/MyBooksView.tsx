@@ -30,6 +30,7 @@ export function MyBooksView() {
     booksError,
     activeBookId,
     setActiveBookId,
+    openBookWorkspace,
     openCreateBookModal,
     openEditBookModal,
     duplicateBook,
@@ -292,15 +293,34 @@ export function MyBooksView() {
                 </div>
               )}
 
-              <div className="pt-4 border-t border-border-hairline grid grid-cols-2 gap-2">
+              {selectedBook.is_archived && selectedBook.previous_status && (
+                <p className="text-xs text-ink-muted bg-ivory border border-border-hairline rounded px-3 py-2">
+                  Archived from status:{' '}
+                  <span className="font-medium text-ink">
+                    {getStatusLabel(selectedBook.previous_status)}
+                  </span>
+                  . Restoring returns the book to this stage.
+                </p>
+              )}
+
+              <div className="pt-4 border-t border-border-hairline space-y-2">
                 <button
                   type="button"
-                  onClick={() => openEditBookModal(selectedBook)}
-                  className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium bg-ink text-paper rounded hover:opacity-90 transition-opacity cursor-pointer"
+                  onClick={() => openBookWorkspace(selectedBook.id)}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2.5 text-xs font-medium bg-amber-accent text-paper rounded hover:bg-amber-accent-hover transition-colors cursor-pointer"
                 >
-                  <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Edit</span>
+                  <BookOpen className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Open Book Workspace</span>
                 </button>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => openEditBookModal(selectedBook)}
+                    className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium bg-ink text-paper rounded hover:opacity-90 transition-opacity cursor-pointer"
+                  >
+                    <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Edit</span>
+                  </button>
                 <button
                   type="button"
                   onClick={() => void duplicateBook(selectedBook)}
@@ -334,6 +354,7 @@ export function MyBooksView() {
                   <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                   <span>Delete</span>
                 </button>
+                </div>
               </div>
             </aside>
           )}

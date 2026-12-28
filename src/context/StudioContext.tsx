@@ -10,12 +10,15 @@ import {
 import type { Session, SupabaseClient, User } from '@supabase/supabase-js';
 import { fetchServerConfigStatus } from '../lib/apiClient.ts';
 import {
+  archiveBookRecord,
   clearLocalWorkspaceData,
   createBook as repoCreateBook,
   deleteBook as repoDeleteBook,
   listBooks as repoListBooks,
   loadLocalActivity,
   loadStudioDefaults,
+  recordBookActivity,
+  restoreBookFromArchiveRecord,
   saveLocalActivity,
   saveStudioDefaults,
   updateBook as repoUpdateBook,
@@ -39,9 +42,21 @@ export interface NoticeMessage {
   text: string;
 }
 
+interface PendingNavAction {
+  kind: 'nav' | 'workspace';
+  navId?: NavModuleId;
+  bookId?: string;
+}
+
 interface StudioContextValue {
   activeNav: NavModuleId;
   setActiveNav: (id: NavModuleId) => void;
+  openBookWorkspace: (bookId: string) => void;
+  hasUnsavedChanges: boolean;
+  setHasUnsavedChanges: (dirty: boolean) => void;
+  pendingNavPromptOpen: boolean;
+  confirmPendingNav: () => void;
+  cancelPendingNav: () => void;
   configStatus: ServerConfigStatus | null;
   configError: string | null;
   backendMode: BackendMode;
@@ -67,6 +82,7 @@ interface StudioContextValue {
   signOut: () => Promise<void>;
   addBook: (draft: BookDraftInput) => Promise<BookRecord | null>;
   editBook: (id: string, patch: Partial<BookDraftInput>) => Promise<BookRecord | null>;
+  applyRestoredBook: (book: BookRecord) => void;
   duplicateBook: (book: BookRecord) => Promise<BookRecord | null>;
   toggleArchiveBook: (book: BookRecord) => Promise<void>;
   removeBook: (book: BookRecord) => Promise<void>;
@@ -83,7 +99,10 @@ interface StudioContextValue {
 const StudioContext = createContext<StudioContextValue | null>(null);
 
 export function StudioProvider({ children }: { children: ReactNode }) {
-  const [activeNav, setActiveNav] = useState<NavModuleId>('dashboard');
+  const [activeNav, setActiveNavState] = useState<NavModuleId>('dashboard');
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  const [pendingNav, setPendingNav] = useState<PendingNavAction | null>(null);
+
   const [configStatus, setConfigStatus] = useState<ServerConfigStatus | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
   const [supabaseClient, setSupabaseClient] = useState<SupabaseClient | null>(null);
@@ -113,18 +132,59 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     return () => window.clearTimeout(timer);
   }, [notice]);
 
-  const recordActivity = useCallback((action: string, bookTitle: string, detail: string) => {
+  const setActiveNav = useCallback(
+    (id: NavModuleId) => {
+      if (id === activeNav) return;
+      if (hasUnsavedChanges) {
+        setPendingNav({ kind: 'nav', navId: id });
+        return;
+      }
+      setActiveNavState(id);
+    },
+    [activeNav, hasUnsavedChanges],
+  );
+
+  const openBookWorkspace = useCallback(
+    (bookId: string) => {
+      if (activeNav === 'book_workspace' && activeBookId === bookId) return;
+      if (hasUnsavedChanges) {
+        setPendingNav({ kind: 'workspace', bookId });
+        return;
+      }
+      setActiveBookId(bookId);
+      setActiveNavState('book_workspace');
+    },
+    [activeNav, activeBookId, hasUnsavedChanges],
+  );
+
+  const confirmPendingNav = useCallback(() => {
+    const action = pendingNav;
+    setPendingNav(null);
+    setHasUnsavedChanges(false);
+    if (!action) return;
+    if (action.kind === 'workspace' && action.bookId) {
+      setActiveBookId(action.bookId);
+      setActiveNavState('book_workspace');
+    } else if (action.kind === 'nav' && action.navId) {
+      setActiveNavState(action.navId);
+    }
+  }, [pendingNav]);
+
+  const cancelPendingNav = useCallback(() => setPendingNav(null), []);
+
+  const recordActivity = useCallback((action: string, bookTitle: string, detail: string, bookId?: string) => {
     setActivity((prev) => {
       const next: ActivityEntry[] = [
         {
           id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+          bookId,
           action,
           bookTitle,
           detail,
           timestamp: new Date().toISOString(),
         },
         ...prev,
-      ].slice(0, 40);
+      ].slice(0, 60);
       saveLocalActivity(next);
       return next;
     });
@@ -154,7 +214,6 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     void refreshConfig();
   }, [refreshConfig]);
 
-  // Subscribe to Supabase Auth session when configured
   useEffect(() => {
     if (!supabaseClient) return;
 
@@ -267,6 +326,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     await supabaseClient.auth.signOut();
     setBooks([]);
     setActiveBookId(null);
+    setHasUnsavedChanges(false);
+    setActiveNavState('dashboard');
     showNotice('info', 'Signed out.');
   }, [supabaseClient, showNotice]);
 
@@ -276,7 +337,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const ensureCanMutate = useCallback((): boolean => {
     if (backendMode === 'supabase_signed_out') {
       showNotice('warning', 'Please sign in to your Supabase account in Settings before making changes.');
-      setActiveNav('settings');
+      setActiveNavState('settings');
       return false;
     }
     return true;
@@ -289,10 +350,17 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         const created = await repoCreateBook(activeClient, activeUserId, draft);
         setBooks((prev) => [created, ...prev]);
         setActiveBookId(created.id);
-        recordActivity('Created book', created.title, `${created.trim_size} · ${created.target_page_count} pages`);
+        recordActivity(
+          'Created book',
+          created.title,
+          `${created.trim_size} · ${created.target_page_count} pages`,
+          created.id,
+        );
         showNotice(
           'success',
-          activeClient ? `Saved "${created.title}" to Supabase.` : `Saved "${created.title}" in local development mode.`,
+          activeClient
+            ? `Saved "${created.title}" to Supabase.`
+            : `Saved "${created.title}" in local development mode.`,
         );
         return created;
       } catch (err) {
@@ -309,7 +377,14 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       try {
         const updated = await repoUpdateBook(activeClient, activeUserId, id, patch);
         setBooks((prev) => prev.map((b) => (b.id === id ? updated : b)));
-        recordActivity('Updated book', updated.title, 'Saved specifications and metadata');
+        void recordBookActivity(
+          activeClient,
+          activeUserId,
+          updated.id,
+          'Book updated',
+          `Status: ${updated.status} · ${updated.trim_size} · ${updated.target_page_count} pp`,
+        );
+        recordActivity('Updated book', updated.title, 'Saved specifications and metadata', updated.id);
         showNotice('success', `Updated "${updated.title}".`);
         return updated;
       } catch (err) {
@@ -319,6 +394,11 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     },
     [ensureCanMutate, activeClient, activeUserId, recordActivity, showNotice],
   );
+
+  const applyRestoredBook = useCallback((restored: BookRecord) => {
+    setBooks((prev) => prev.map((b) => (b.id === restored.id ? restored : b)));
+    recordActivity('Restored snapshot', restored.title, 'Reverted book to an earlier snapshot', restored.id);
+  }, [recordActivity]);
 
   const duplicateBook = useCallback(
     async (book: BookRecord): Promise<BookRecord | null> => {
@@ -342,13 +422,14 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         publisher_name: book.publisher_name,
         isbn: null,
         status: 'planning',
+        previous_status: null,
         progress_percent: book.progress_percent,
         is_archived: false,
         is_sample: book.is_sample,
       };
       const created = await addBook(draft);
       if (created) {
-        recordActivity('Duplicated book', created.title, `Copied from "${book.title}"`);
+        recordActivity('Duplicated book', created.title, `Copied from "${book.title}"`, created.id);
       }
       return created;
     },
@@ -358,19 +439,25 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const toggleArchiveBook = useCallback(
     async (book: BookRecord) => {
       if (!ensureCanMutate()) return;
-      const nextArchived = !book.is_archived;
       try {
-        const updated = await repoUpdateBook(activeClient, activeUserId, book.id, {
-          is_archived: nextArchived,
-          status: nextArchived ? 'archived' : 'planning',
-        });
+        const updated = book.is_archived
+          ? await restoreBookFromArchiveRecord(activeClient, activeUserId, book)
+          : await archiveBookRecord(activeClient, activeUserId, book);
         setBooks((prev) => prev.map((b) => (b.id === book.id ? updated : b)));
         recordActivity(
-          nextArchived ? 'Archived book' : 'Restored book',
+          updated.is_archived ? 'Archived book' : 'Restored book',
           updated.title,
-          nextArchived ? 'Moved to archive' : 'Returned to active library',
+          updated.is_archived
+            ? `Saved previous status: ${updated.previous_status ?? 'planning'}`
+            : `Restored status: ${updated.status}`,
+          updated.id,
         );
-        showNotice('info', nextArchived ? `Archived "${book.title}".` : `Restored "${book.title}".`);
+        showNotice(
+          'info',
+          updated.is_archived
+            ? `Archived "${book.title}" (previous status preserved: ${updated.previous_status ?? 'planning'}).`
+            : `Restored "${book.title}" to status "${updated.status}".`,
+        );
       } catch (err) {
         showNotice('error', err instanceof Error ? err.message : 'Unable to update archive status.');
       }
@@ -388,13 +475,16 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           setActiveBookId((curr) => (curr === book.id ? next[0]?.id ?? null : curr));
           return next;
         });
-        recordActivity('Deleted book', book.title, 'Removed from workspace');
+        if (activeNav === 'book_workspace' && activeBookId === book.id) {
+          setActiveNavState('books');
+        }
+        recordActivity('Deleted book', book.title, 'Removed from workspace', book.id);
         showNotice('info', `Deleted "${book.title}".`);
       } catch (err) {
         showNotice('error', err instanceof Error ? err.message : 'Unable to delete book.');
       }
     },
-    [ensureCanMutate, activeClient, activeUserId, recordActivity, showNotice],
+    [ensureCanMutate, activeClient, activeUserId, activeNav, activeBookId, recordActivity, showNotice],
   );
 
   const loadSampleWorkbook = useCallback(async () => {
@@ -407,7 +497,12 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     }
     const created = await addBook(buildSampleWorkbookDraft());
     if (created) {
-      recordActivity('Loaded sample project', created.title, 'Starter test project (not cloud-synced unless signed in)');
+      recordActivity(
+        'Loaded sample project',
+        created.title,
+        'Starter test project (not cloud-synced unless signed in)',
+        created.id,
+      );
     }
   }, [books, addBook, recordActivity, showNotice]);
 
@@ -425,6 +520,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     if (backendMode === 'local_dev') {
       setBooks([]);
       setActiveBookId(null);
+      setHasUnsavedChanges(false);
     }
     setActivity([]);
     showNotice('info', 'Cleared local development workspace data.');
@@ -478,6 +574,12 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const value: StudioContextValue = {
     activeNav,
     setActiveNav,
+    openBookWorkspace,
+    hasUnsavedChanges,
+    setHasUnsavedChanges,
+    pendingNavPromptOpen: Boolean(pendingNav),
+    confirmPendingNav,
+    cancelPendingNav,
     configStatus,
     configError,
     backendMode,
@@ -503,6 +605,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     signOut,
     addBook,
     editBook,
+    applyRestoredBook,
     duplicateBook,
     toggleArchiveBook,
     removeBook,

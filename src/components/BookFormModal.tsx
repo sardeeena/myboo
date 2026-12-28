@@ -141,6 +141,9 @@ export function BookFormModal() {
       .filter(Boolean)
       .slice(0, 20);
 
+    const normalizedPaper: PaperType =
+      bookFormat !== 'ebook' && interiorType !== 'black_and_white' ? 'white' : paperType;
+
     const draft: BookDraftInput = {
       title: title.trim(),
       subtitle: subtitle.trim(),
@@ -152,7 +155,7 @@ export function BookFormModal() {
       interior_type: interiorType,
       trim_size: trimSize,
       target_page_count: Number(targetPageCount),
-      paper_type: paperType,
+      paper_type: normalizedPaper,
       ink_type: interiorType === 'black_and_white' ? 'black' : 'color',
       bleed_config: bleedConfig,
       target_marketplace: marketplace,
@@ -161,6 +164,7 @@ export function BookFormModal() {
       publisher_name: publisherName.trim() || 'MyBoo Publishing',
       isbn: editingBook?.isbn ?? null,
       status,
+      previous_status: editingBook?.previous_status ?? null,
       progress_percent: Math.max(0, Math.min(100, Number(progressPercent) || 0)),
       is_archived: status === 'archived',
       is_sample: editingBook?.is_sample ?? false,

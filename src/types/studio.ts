@@ -1,6 +1,9 @@
+import { KDP_TRIM_CATALOG } from '../../shared/kdpSpecs.ts';
+
 export type NavModuleId =
   | 'dashboard'
   | 'books'
+  | 'book_workspace'
   | 'research'
   | 'planner'
   | 'writer'
@@ -40,6 +43,7 @@ export type InteriorType = 'black_and_white' | 'standard_color' | 'premium_color
 export type PaperType = 'white' | 'cream';
 export type InkType = 'black' | 'color';
 export type BleedConfig = 'no_bleed' | 'bleed';
+export type VersionKind = 'manual' | 'auto_recovery' | 'restored';
 
 export interface BookRecord {
   id: string;
@@ -64,6 +68,7 @@ export interface BookRecord {
   publisher_name: string;
   isbn?: string | null;
   status: ProjectStatus;
+  previous_status?: Exclude<ProjectStatus, 'archived'> | null;
   progress_percent: number;
   is_archived: boolean;
   is_sample: boolean;
@@ -76,8 +81,32 @@ export type BookDraftInput = Omit<
   'id' | 'project_id' | 'user_id' | 'created_at' | 'updated_at'
 >;
 
+export interface ProjectVersionRecord {
+  id: string;
+  book_id: string;
+  user_id?: string;
+  version_number: number;
+  version_kind: VersionKind;
+  version_label: string;
+  summary: string;
+  snapshot: Partial<BookRecord>;
+  created_by_label?: string;
+  created_at: string;
+}
+
+export interface ProjectActivityRecord {
+  id: string;
+  book_id: string;
+  user_id?: string;
+  action: string;
+  summary: string;
+  metadata?: Record<string, unknown>;
+  created_at: string;
+}
+
 export interface ActivityEntry {
   id: string;
+  bookId?: string;
   action: string;
   bookTitle: string;
   detail: string;
@@ -324,14 +353,7 @@ export const NAV_MODULES: NavModuleMeta[] = [
   },
 ];
 
-export const KDP_TRIM_SIZES: { value: string; label: string; widthIn: number; heightIn: number }[] = [
-  { value: '8.5x11', label: '8.5" × 11" (Workbooks & Coloring)', widthIn: 8.5, heightIn: 11 },
-  { value: '8.5x8.5', label: '8.5" × 8.5" (Square Picture Books)', widthIn: 8.5, heightIn: 8.5 },
-  { value: '8x10', label: '8" × 10" (Activity & Storybooks)', widthIn: 8, heightIn: 10 },
-  { value: '6x9', label: '6" × 9" (Compact Reader)', widthIn: 6, heightIn: 9 },
-  { value: '7.5x9.25', label: '7.5" × 9.25" (Composition Workbook)', widthIn: 7.5, heightIn: 9.25 },
-  { value: '7x10', label: '7" × 10" (Educational Workbook)', widthIn: 7, heightIn: 10 },
-];
+export const KDP_TRIM_SIZES = KDP_TRIM_CATALOG;
 
 export const BOOK_CATEGORIES: { value: BookCategory; label: string }[] = [
   { value: 'workbook', label: 'Educational Workbook' },

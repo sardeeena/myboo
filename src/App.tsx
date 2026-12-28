@@ -1,11 +1,13 @@
 import { useState } from 'react';
 import { X } from 'lucide-react';
 import { BookFormModal } from './components/BookFormModal.tsx';
+import { ConfirmDialog } from './components/ConfirmDialog.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { SetupBanner } from './components/SetupBanner.tsx';
 import { Sidebar } from './components/Sidebar.tsx';
 import { TopBar } from './components/TopBar.tsx';
 import { StudioProvider, useStudio } from './context/StudioContext.tsx';
+import { BookWorkspaceView } from './modules/BookWorkspaceView.tsx';
 import { DashboardView } from './modules/DashboardView.tsx';
 import { MyBooksView } from './modules/MyBooksView.tsx';
 import { PhaseWorkspaceView } from './modules/PhaseWorkspaceView.tsx';
@@ -13,7 +15,14 @@ import { SettingsView } from './modules/SettingsView.tsx';
 import { NAV_MODULES } from './types/studio.ts';
 
 function StudioShell() {
-  const { activeNav, notice, dismissNotice } = useStudio();
+  const {
+    activeNav,
+    notice,
+    dismissNotice,
+    pendingNavPromptOpen,
+    confirmPendingNav,
+    cancelPendingNav,
+  } = useStudio();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const currentModule = NAV_MODULES.find((m) => m.id === activeNav);
@@ -21,6 +30,7 @@ function StudioShell() {
   const renderMainContent = () => {
     if (activeNav === 'dashboard') return <DashboardView />;
     if (activeNav === 'books') return <MyBooksView />;
+    if (activeNav === 'book_workspace') return <BookWorkspaceView />;
     if (activeNav === 'settings') return <SettingsView />;
     if (currentModule) return <PhaseWorkspaceView module={currentModule} />;
     return <DashboardView />;
@@ -40,6 +50,17 @@ function StudioShell() {
       </div>
 
       <BookFormModal />
+
+      <ConfirmDialog
+        open={pendingNavPromptOpen}
+        title="Discard unsaved changes?"
+        description="You have unsaved changes in the Book Workspace. Leaving now will discard those edits."
+        confirmLabel="Discard and leave"
+        cancelLabel="Stay here"
+        destructive
+        onConfirm={confirmPendingNav}
+        onCancel={cancelPendingNav}
+      />
 
       {notice && (
         <div

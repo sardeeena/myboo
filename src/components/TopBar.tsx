@@ -27,7 +27,9 @@ export function TopBar({ onOpenMobileMenu }: TopBarProps) {
           <span className="text-border-strong hidden sm:inline" aria-hidden="true">
             /
           </span>
-          <span className="font-medium text-ink">{meta?.label ?? 'Studio'}</span>
+          <span className="font-medium text-ink">
+            {activeNav === 'book_workspace' ? 'Book Workspace' : (meta?.label ?? 'Studio')}
+          </span>
           {activeBook && activeNav !== 'dashboard' && activeNav !== 'settings' && (
             <>
               <span className="text-border-strong hidden md:inline" aria-hidden="true">

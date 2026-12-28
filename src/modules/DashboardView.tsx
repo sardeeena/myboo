@@ -25,7 +25,7 @@ export function DashboardView() {
     openCreateBookModal,
     loadSampleWorkbook,
     setActiveNav,
-    setActiveBookId,
+    openBookWorkspace,
     backendMode,
   } = useStudio();
 
@@ -40,8 +40,7 @@ export function DashboardView() {
     .slice(0, 5);
 
   const openBookInLibrary = (id: string) => {
-    setActiveBookId(id);
-    setActiveNav('books');
+    openBookWorkspace(id);
   };
 
   return (

@@ -28,6 +28,7 @@ export function buildSampleWorkbookDraft(): BookDraftInput {
     publisher_name: 'MyBoo Publishing',
     isbn: null,
     status: 'planning',
+    previous_status: null,
     progress_percent: 15,
     is_archived: false,
     is_sample: true,

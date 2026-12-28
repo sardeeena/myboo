@@ -8,14 +8,14 @@ MyBoo Book Studio uses **Supabase** exclusively for PostgreSQL persistence, user
 2. Choose a region close to your publishing team (e.g., `eu-west-2` or `us-east-1`).
 3. Save the database password securely in your password manager.
 
-## 2. Run the Initial Migration
+## 2. Run the Database Migrations (In Order)
 
-1. Open **SQL Editor** in your Supabase dashboard (or use the Supabase CLI with `supabase db push`).
-2. Paste and execute the contents of:
-   `supabase/migrations/0001_initial_schema.sql`
-3. Verify that all 14 tables exist in **Table Editor** with **RLS enabled**:
-   `profiles`, `projects`, `books`, `templates`, `book_pages`, `page_elements`, `characters`, `illustrations`, `ai_generations`, `validation_reports`, `project_versions`, `exports`, `research_records`, `publishing_metadata`.
-4. Verify in **Storage** that two **private** buckets exist:
+1. Open **SQL Editor** in your Supabase dashboard (or use the Supabase CLI with `supabase db push` in a staging/development environment first). Never auto-apply migrations directly to production without explicit review.
+2. Paste and execute **`supabase/migrations/0001_initial_schema.sql`**.
+3. Paste and execute **`supabase/migrations/0002_hardening_and_phase2.sql`**. This hardens cross-user composite foreign keys, database function `search_path`, private Storage `UPDATE`/upsert policies, archive status preservation (`previous_status`), `project_activities`, and atomic RPCs (`create_book_with_project`, `archive_book`, `restore_book_from_archive`, `create_book_version`, `restore_book_version`).
+4. Verify that all **15 tables** exist in **Table Editor** with **RLS enabled**:
+   `profiles`, `projects`, `books`, `templates`, `book_pages`, `page_elements`, `characters`, `illustrations`, `ai_generations`, `validation_reports`, `project_versions`, `project_activities`, `exports`, `research_records`, `publishing_metadata`.
+5. Verify in **Storage** that two **private** buckets exist with `SELECT`, `INSERT`, `UPDATE`, and `DELETE` owner policies scoped to `{auth.uid()}/{book_id}/...`:
    - `book-assets` (images up to 15 MB)
    - `book-exports` (PDF/ZIP files up to 100 MB)
 

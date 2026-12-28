@@ -20,6 +20,7 @@ import { NAV_MODULES, type NavModuleId } from '../types/studio.ts';
 const ICON_MAP: Record<NavModuleId, typeof LayoutDashboard> = {
   dashboard: LayoutDashboard,
   books: BookOpen,
+  book_workspace: BookOpen,
   research: Search,
   planner: ListChecks,
   writer: PenTool,
