@@ -1,0 +1,6 @@
+{
+  "name": "MyBoo Book Studio",
+  "description": "AI-powered children's book publishing workstation for planning, authoring, illustrating, designing, validating, and preparing KDP-ready books.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

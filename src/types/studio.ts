@@ -1,0 +1,379 @@
+export type NavModuleId =
+  | 'dashboard'
+  | 'books'
+  | 'research'
+  | 'planner'
+  | 'writer'
+  | 'illustrations'
+  | 'designer'
+  | 'cover'
+  | 'qc'
+  | 'pdf'
+  | 'publishing'
+  | 'assets'
+  | 'settings';
+
+export type ProjectStatus =
+  | 'idea'
+  | 'research'
+  | 'planning'
+  | 'drafting'
+  | 'illustrating'
+  | 'designing'
+  | 'validating'
+  | 'ready_to_export'
+  | 'completed'
+  | 'archived';
+
+export type BookCategory =
+  | 'workbook'
+  | 'tracing_handwriting'
+  | 'activity_book'
+  | 'coloring_book'
+  | 'storybook'
+  | 'alphabet_numbers'
+  | 'preschool_learning'
+  | 'other';
+
+export type BookFormat = 'paperback' | 'hardcover' | 'ebook';
+export type InteriorType = 'black_and_white' | 'standard_color' | 'premium_color';
+export type PaperType = 'white' | 'cream';
+export type InkType = 'black' | 'color';
+export type BleedConfig = 'no_bleed' | 'bleed';
+
+export interface BookRecord {
+  id: string;
+  project_id?: string;
+  user_id?: string;
+  title: string;
+  subtitle: string;
+  description: string;
+  target_age_group: string;
+  language: string;
+  category: BookCategory;
+  book_format: BookFormat;
+  interior_type: InteriorType;
+  trim_size: string;
+  target_page_count: number;
+  paper_type: PaperType;
+  ink_type: InkType;
+  bleed_config: BleedConfig;
+  target_marketplace: string;
+  keywords: string[];
+  author_name: string;
+  publisher_name: string;
+  isbn?: string | null;
+  status: ProjectStatus;
+  progress_percent: number;
+  is_archived: boolean;
+  is_sample: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export type BookDraftInput = Omit<
+  BookRecord,
+  'id' | 'project_id' | 'user_id' | 'created_at' | 'updated_at'
+>;
+
+export interface ActivityEntry {
+  id: string;
+  action: string;
+  bookTitle: string;
+  detail: string;
+  timestamp: string;
+}
+
+export interface StudioDefaults {
+  authorName: string;
+  publisherName: string;
+  language: string;
+  marketplace: string;
+  trimSize: string;
+}
+
+export interface ServerConfigStatus {
+  mode: 'supabase' | 'local_dev';
+  supabase: {
+    configured: boolean;
+    hasUrl: boolean;
+    hasAnonKey: boolean;
+    hasServiceRoleKey: boolean;
+    publicUrl: string | null;
+    publicAnonKey: string | null;
+    assetsBucket: string;
+    exportsBucket: string;
+  };
+  providers: {
+    text: {
+      provider: string;
+      model: string;
+      configured: boolean;
+      costNotice: string;
+    };
+    image: {
+      provider: string;
+      configured: boolean;
+      costNotice: string;
+    };
+  };
+  environment: string;
+}
+
+export interface NavModuleMeta {
+  id: NavModuleId;
+  label: string;
+  group: 'studio' | 'workflow' | 'production' | 'system';
+  phase: number;
+  status: 'active' | 'planned';
+  summary: string;
+  tables: string[];
+  capabilities: string[];
+}
+
+export const NAV_MODULES: NavModuleMeta[] = [
+  {
+    id: 'dashboard',
+    label: 'Dashboard',
+    group: 'studio',
+    phase: 1,
+    status: 'active',
+    summary: 'Overview of active book titles, progress, recent activity, and quick actions.',
+    tables: ['projects', 'books'],
+    capabilities: [],
+  },
+  {
+    id: 'books',
+    label: 'My Books',
+    group: 'studio',
+    phase: 1,
+    status: 'active',
+    summary: 'Create, inspect, edit, duplicate, archive, and manage KDP specifications per title.',
+    tables: ['projects', 'books', 'project_versions'],
+    capabilities: [],
+  },
+  {
+    id: 'research',
+    label: 'Research Lab',
+    group: 'workflow',
+    phase: 3,
+    status: 'planned',
+    summary:
+      'Structured niche, age-group, topic, keyword, and concept comparison notes separating sourced facts, user notes, and AI estimates.',
+    tables: ['research_records'],
+    capabilities: [
+      'Niche, audience, and age-group worksheets',
+      'Keyword and topic bank with explicit source provenance',
+      'Concept comparison records linked directly to books',
+      'No scraped marketplace figures or fabricated sales claims',
+    ],
+  },
+  {
+    id: 'planner',
+    label: 'Book Planner',
+    group: 'workflow',
+    phase: 3,
+    status: 'planned',
+    summary:
+      'Define learning objectives, section architecture, page-by-page outlines, activity types, and difficulty progression before writing.',
+    tables: ['book_pages', 'books'],
+    capabilities: [
+      'Learning objectives and educational level mapping',
+      'Section and chapter breakdown with page allocations',
+      'Activity type cadence and difficulty progression controls',
+      'Explicit human approval gate prior to content generation',
+    ],
+  },
+  {
+    id: 'writer',
+    label: 'AI Writer',
+    group: 'workflow',
+    phase: 4,
+    status: 'planned',
+    summary:
+      'Dedicated drafting space for age-appropriate stories, instructions, exercises, and answer keys using a swappable AI provider adapter.',
+    tables: ['ai_generations', 'book_pages', 'page_elements'],
+    capabilities: [
+      'Draft instructions, stories, worksheets, questions, and answer keys',
+      'Manual generation triggers with usage and cost ledger tracking',
+      'Approval locks so regeneration never overwrites approved copy',
+      'Provenance tracking (human-created, human-edited, AI-assisted, AI-generated)',
+    ],
+  },
+  {
+    id: 'illustrations',
+    label: 'Illustration Lab',
+    group: 'workflow',
+    phase: 5,
+    status: 'planned',
+    summary:
+      'Generate, review, and organize standalone character sheets and illustrations — never full flat book pages.',
+    tables: ['characters', 'illustrations', 'ai_generations'],
+    capabilities: [
+      'Character consistency sheets and visual trait definitions',
+      'Configurable image provider adapter with explicit cost notices',
+      'Approve, reject, or regenerate individual illustration assets',
+      'Private Supabase Storage storage scoped per user and book',
+    ],
+  },
+  {
+    id: 'designer',
+    label: 'Page Designer',
+    group: 'production',
+    phase: 6,
+    status: 'planned',
+    summary:
+      'Deterministic structured page editor supporting text blocks, writing lines, dotted tracing paths, shapes, worksheets, and placed illustrations.',
+    tables: ['book_pages', 'page_elements', 'templates'],
+    capabilities: [
+      'Page-by-page strip navigation, reorder, duplicate, and delete',
+      'Vector-accurate writing lines, dotted tracing letters, and answer boxes',
+      'Strict separation of text layers from illustration assets',
+      'Reusable layout templates stored as structured JSON schemas',
+    ],
+  },
+  {
+    id: 'cover',
+    label: 'Cover Studio',
+    group: 'production',
+    phase: 7,
+    status: 'planned',
+    summary:
+      'Front, spine, and back cover workspace calculating exact print dimensions from KDP trim size, paper stock, and final page count.',
+    tables: ['books', 'exports'],
+    capabilities: [
+      'Formula-driven spine width calculation (never guessed)',
+      'Full wraparound cover guide with bleed and barcode safety zones',
+      'Separate front, spine, and back typographic controls',
+      'Continuous print-ready cover PDF export path',
+    ],
+  },
+  {
+    id: 'qc',
+    label: 'Quality Control',
+    group: 'production',
+    phase: 8,
+    status: 'planned',
+    summary:
+      'Automated pre-flight validation against configurable KDP print requirements covering margins, bleed, page numbering, resolution, and text overflow.',
+    tables: ['validation_reports'],
+    capabilities: [
+      'Checks for trim size, bleed, margins, page count, and numbering',
+      'Detection of missing content, duplicate pages, and text overflow',
+      'Image resolution and placement inspection',
+      'Actionable reports grouped by passed, warning, and error states',
+    ],
+  },
+  {
+    id: 'pdf',
+    label: 'PDF Production',
+    group: 'production',
+    phase: 7,
+    status: 'planned',
+    summary:
+      'Server-side vector PDF export engine producing versioned interior and cover PDFs stored privately with full metadata.',
+    tables: ['exports', 'project_versions'],
+    capabilities: [
+      'Vector text and shapes rather than rasterized screenshots',
+      'Accurate trim, bleed, and margin geometry',
+      'Font embedding and PDF metadata generation',
+      'Versioned export history stored in private book-exports bucket',
+    ],
+  },
+  {
+    id: 'publishing',
+    label: 'Publishing Manager',
+    group: 'production',
+    phase: 9,
+    status: 'planned',
+    summary:
+      'Manual KDP launch preparation workspace tracking metadata, keywords, categories, pricing notes, AI disclosures, and release checklists.',
+    tables: ['publishing_metadata', 'books', 'exports'],
+    capabilities: [
+      'Structured metadata, BISAC/category notes, and keyword lists',
+      'AI-generated vs human-authored disclosure readiness checklist',
+      'Linked final interior and cover PDF export versions',
+      'Manual user-controlled workflow (no unauthorized scraping or auto-submit)',
+    ],
+  },
+  {
+    id: 'assets',
+    label: 'Asset Library',
+    group: 'production',
+    phase: 5,
+    status: 'planned',
+    summary:
+      'Centralized repository for private book illustrations, character references, templates, and provenance metadata across all titles.',
+    tables: ['illustrations', 'characters', 'templates'],
+    capabilities: [
+      'Filter by book, page, approval status, and provenance type',
+      'Private signed-URL access enforced by Supabase Storage RLS',
+      'File size, dimensions, and MIME-type inspection',
+      'Safe deletion checks preventing broken page references',
+    ],
+  },
+  {
+    id: 'settings',
+    label: 'Settings',
+    group: 'system',
+    phase: 1,
+    status: 'active',
+    summary: 'Supabase backend status, authentication, AI provider readiness, publishing defaults, and local data tools.',
+    tables: ['profiles'],
+    capabilities: [],
+  },
+];
+
+export const KDP_TRIM_SIZES: { value: string; label: string; widthIn: number; heightIn: number }[] = [
+  { value: '8.5x11', label: '8.5" × 11" (Workbooks & Coloring)', widthIn: 8.5, heightIn: 11 },
+  { value: '8.5x8.5', label: '8.5" × 8.5" (Square Picture Books)', widthIn: 8.5, heightIn: 8.5 },
+  { value: '8x10', label: '8" × 10" (Activity & Storybooks)', widthIn: 8, heightIn: 10 },
+  { value: '6x9', label: '6" × 9" (Compact Reader)', widthIn: 6, heightIn: 9 },
+  { value: '7.5x9.25', label: '7.5" × 9.25" (Composition Workbook)', widthIn: 7.5, heightIn: 9.25 },
+  { value: '7x10', label: '7" × 10" (Educational Workbook)', widthIn: 7, heightIn: 10 },
+];
+
+export const BOOK_CATEGORIES: { value: BookCategory; label: string }[] = [
+  { value: 'workbook', label: 'Educational Workbook' },
+  { value: 'tracing_handwriting', label: 'Handwriting & Tracing' },
+  { value: 'activity_book', label: 'Activity Book' },
+  { value: 'coloring_book', label: 'Coloring Book' },
+  { value: 'storybook', label: 'Children’s Storybook' },
+  { value: 'alphabet_numbers', label: 'Alphabet & Numbers' },
+  { value: 'preschool_learning', label: 'Preschool Learning' },
+  { value: 'other', label: 'Other Educational' },
+];
+
+export const PROJECT_STATUSES: { value: ProjectStatus; label: string }[] = [
+  { value: 'idea', label: 'Idea' },
+  { value: 'research', label: 'Research' },
+  { value: 'planning', label: 'Planning' },
+  { value: 'drafting', label: 'Drafting' },
+  { value: 'illustrating', label: 'Illustrating' },
+  { value: 'designing', label: 'Designing' },
+  { value: 'validating', label: 'Validating' },
+  { value: 'ready_to_export', label: 'Ready to Export' },
+  { value: 'completed', label: 'Completed' },
+  { value: 'archived', label: 'Archived' },
+];
+
+export const AGE_GROUPS = [
+  '2-4 years',
+  '3-5 years',
+  '4-6 years',
+  '5-7 years',
+  '6-8 years',
+  '8-10 years',
+  '8-12 years',
+];
+
+export const MARKETPLACES = [
+  'Amazon.com',
+  'Amazon.co.uk',
+  'Amazon.de',
+  'Amazon.fr',
+  'Amazon.ca',
+  'Amazon.com.au',
+];
+
+export const LANGUAGES = ['English', 'French', 'Spanish', 'German', 'Italian', 'Portuguese'];
