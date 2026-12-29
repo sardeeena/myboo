@@ -5,10 +5,10 @@ import fs2 from "fs";
 import { fileURLToPath as fileURLToPath2 } from "url";
 
 // server/app.ts
-import crypto3 from "node:crypto";
+import crypto4 from "node:crypto";
 import express from "express";
 import { rateLimit } from "express-rate-limit";
-import { z as z7 } from "zod";
+import { z as z8 } from "zod";
 
 // server/config.ts
 import "dotenv/config";
@@ -1231,10 +1231,10 @@ function convertWriterContentToPageElements(content, trimSize, marginIn = 0.625)
   const maxY = pt(pageH - marginIn);
   const elements = [];
   let cursorY = pt(marginIn);
-  let z8 = 0;
+  let z9 = 0;
   elements.push({
     element_type: "heading",
-    z_index: z8++,
+    z_index: z9++,
     x: startX,
     y: cursorY,
     width: usableW,
@@ -1255,7 +1255,7 @@ function convertWriterContentToPageElements(content, trimSize, marginIn = 0.625)
     const yPos = Math.min(cursorY, Math.max(pt(marginIn), maxY - height));
     elements.push({
       element_type: BLOCK_TYPE_TO_ELEMENT[block.type],
-      z_index: z8++,
+      z_index: z9++,
       x: startX,
       y: yPos,
       width: usableW,
@@ -1280,7 +1280,7 @@ function convertWriterContentToPageElements(content, trimSize, marginIn = 0.625)
     const yPos = Math.min(cursorY, Math.max(pt(marginIn), maxY - height));
     elements.push({
       element_type: "answer_area",
-      z_index: z8++,
+      z_index: z9++,
       x: startX,
       y: yPos,
       width: usableW,
@@ -2749,6 +2749,297 @@ var qcSuggestionReviewSchema = z6.object({
   decision: z6.enum(["approved", "rejected", "applied"]),
   note: z6.string().trim().max(800).optional().default("")
 }).strict();
+
+// shared/pdfProductionSchemas.ts
+import { z as z7 } from "zod";
+var READING_DIRECTIONS = ["ltr", "rtl"];
+var TARGET_PLATFORMS = ["amazon_kdp", "generic_print_pdf"];
+var PRODUCTION_PROFILES = ["kdp_print_ready", "review_proof"];
+var EXPORT_MODES = ["proof", "final"];
+var readingDirectionEnum = z7.enum(READING_DIRECTIONS);
+var targetPlatformEnum = z7.enum(TARGET_PLATFORMS);
+var productionProfileEnum = z7.enum(PRODUCTION_PROFILES);
+var exportModeEnum = z7.enum(EXPORT_MODES);
+var productionConfigSchema = z7.object({
+  book_format: z7.enum(["paperback", "hardcover", "ebook"]).default("paperback"),
+  trim_size: z7.string().trim().min(1, "Trim size is required").max(40).default("8.5x11"),
+  interior_type: z7.enum(["black_and_white", "standard_color", "premium_color"]).default("black_and_white"),
+  paper_type: z7.enum(["white", "cream"]).default("white"),
+  ink_type: z7.enum(["black", "color"]).default("black"),
+  bleed_config: z7.enum(["no_bleed", "bleed"]).default("no_bleed"),
+  page_count_override: z7.number().int().min(24).max(828).nullable().optional().default(null),
+  reading_direction: readingDirectionEnum.default("ltr"),
+  target_platform: targetPlatformEnum.default("amazon_kdp"),
+  production_profile: productionProfileEnum.default("kdp_print_ready"),
+  cover_finish: z7.enum(["matte", "glossy"]).default("matte"),
+  include_barcode_zone: z7.boolean().default(true),
+  include_proof_guides_default: z7.boolean().default(false)
+}).strict();
+var productionApprovalRequestSchema = z7.object({
+  acknowledged_kdp_previewer: z7.literal(true, {
+    message: "Confirm that final files must also be checked in Amazon KDP Print Previewer."
+  }),
+  acknowledged_human_review: z7.literal(true, {
+    message: "Confirm that you have personally reviewed the book and QC report."
+  }),
+  approval_note: z7.string().trim().max(1e3).optional().default(""),
+  qc_report_id: z7.string().uuid().optional().nullable()
+}).strict();
+var productionExportRequestSchema = z7.object({
+  export_type: z7.enum(["interior_pdf", "cover_pdf"]),
+  mode: exportModeEnum.optional().default("proof"),
+  include_proof_guides: z7.boolean().optional().default(false),
+  page_count_override: z7.number().int().min(24).max(828).nullable().optional(),
+  allow_warnings: z7.boolean().optional().default(true),
+  reading_direction: readingDirectionEnum.optional()
+}).strict();
+function canonicalJson(value) {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  }
+  const obj = value;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(",")}}`;
+}
+function buildCanonicalProductionPayload(input) {
+  const sortedPages = [...input.pages].sort((a, b) => a.page_number - b.page_number || a.id.localeCompare(b.id));
+  const sortedElements = [...input.elements].sort(
+    (a, b) => String(a.page_id ?? "").localeCompare(String(b.page_id ?? "")) || a.z_index - b.z_index || a.id.localeCompare(b.id)
+  );
+  const sortedIllustrations = [...input.illustrations ?? []].sort((a, b) => a.id.localeCompare(b.id));
+  return canonicalJson({
+    ruleset: KDP_RULESET_METADATA.version,
+    book: {
+      id: input.book.id,
+      title: input.book.title,
+      subtitle: input.book.subtitle ?? "",
+      author_name: input.book.author_name ?? "",
+      publisher_name: input.book.publisher_name ?? "",
+      description: input.book.description ?? "",
+      book_format: input.book.book_format,
+      interior_type: input.book.interior_type,
+      paper_type: input.book.paper_type,
+      ink_type: input.book.ink_type,
+      trim_size: input.book.trim_size,
+      target_page_count: input.book.target_page_count,
+      bleed_config: input.book.bleed_config,
+      language: input.book.language ?? "",
+      target_age_group: input.book.target_age_group ?? ""
+    },
+    config: input.config,
+    pages: sortedPages.map((p) => ({
+      id: p.id,
+      page_number: p.page_number,
+      revision_number: p.revision_number ?? 1,
+      bleed_enabled: p.bleed_enabled ?? null,
+      background_spec: p.background_spec ?? null
+    })),
+    elements: sortedElements.map((e) => ({
+      id: e.id,
+      page_id: e.page_id ?? null,
+      element_type: e.element_type,
+      z_index: e.z_index,
+      x: e.x,
+      y: e.y,
+      width: e.width,
+      height: e.height,
+      rotation: e.rotation ?? 0,
+      visible: e.visible !== false,
+      illustration_id: e.illustration_id ?? null,
+      content: e.content ?? {},
+      style: e.style ?? {}
+    })),
+    cover: input.cover ? {
+      id: input.cover.id ?? null,
+      revision_number: input.cover.revision_number ?? null,
+      finish: input.cover.finish ?? null,
+      include_barcode_zone: input.cover.include_barcode_zone ?? true,
+      page_count_override: input.cover.page_count_override ?? null,
+      background_spec: input.cover.background_spec ?? null,
+      elements: input.cover.elements ?? []
+    } : null,
+    illustrations: sortedIllustrations.map((i) => ({
+      id: i.id,
+      sha256: i.sha256 ?? null,
+      status: i.status ?? null,
+      width_px: i.width_px ?? null,
+      height_px: i.height_px ?? null
+    }))
+  });
+}
+function buildProductionSourceRefs(input, extras) {
+  return {
+    book_updated_at: extras?.bookUpdatedAt ?? null,
+    page_count: input.pages.length,
+    page_revisions: [...input.pages].sort((a, b) => a.page_number - b.page_number).map((p) => ({
+      id: p.id,
+      page_number: p.page_number,
+      revision_number: Number(p.revision_number ?? 1),
+      updated_at: p.updated_at ?? null
+    })),
+    element_count: input.elements.length,
+    cover_revision: input.cover?.revision_number ?? null,
+    cover_updated_at: input.cover?.updated_at ?? null,
+    illustration_count: (input.illustrations ?? []).length,
+    qc_report_id: extras?.qcReportId ?? null,
+    qc_run_number: extras?.qcRunNumber ?? null,
+    ruleset_version: KDP_RULESET_METADATA.version
+  };
+}
+function deriveDeterministicPdfDate(timestamps) {
+  let maxMs = 0;
+  for (const ts of timestamps) {
+    if (!ts) continue;
+    const ms = Date.parse(ts);
+    if (Number.isFinite(ms) && ms > maxMs) {
+      maxMs = ms;
+    }
+  }
+  return maxMs > 0 ? new Date(maxMs) : /* @__PURE__ */ new Date("2026-01-01T00:00:00.000Z");
+}
+function getMirroredPageGeometryPt(spec, pageNumber = 1, bleedOverride, readingDirection = "ltr") {
+  const base = getPageGeometryPt(spec, pageNumber, bleedOverride);
+  if (readingDirection !== "rtl") {
+    return {
+      ...base,
+      readingDirection: "ltr",
+      gutterSide: base.isOddPage ? "left" : "right"
+    };
+  }
+  const leftMarginPt = base.rightMarginPt;
+  const rightMarginPt = base.leftMarginPt;
+  return {
+    ...base,
+    leftMarginPt,
+    rightMarginPt,
+    readingDirection: "rtl",
+    gutterSide: base.isOddPage ? "right" : "left",
+    safeRectPt: {
+      x: leftMarginPt,
+      y: base.topMarginPt,
+      width: Math.max(36, roundPt(base.trimWidthPt - leftMarginPt - rightMarginPt)),
+      height: Math.max(36, roundPt(base.trimHeightPt - base.topMarginPt - base.bottomMarginPt))
+    }
+  };
+}
+function buildDefaultProductionConfigFromBook(book) {
+  const lang = String(book.language ?? "").toLowerCase();
+  const isRtlLang = /^(ar|he|fa|ur)(-|$)/.test(lang) || /arabic|hebrew|persian|urdu/.test(lang);
+  return productionConfigSchema.parse({
+    book_format: book.book_format ?? "paperback",
+    trim_size: book.trim_size ?? "8.5x11",
+    interior_type: book.interior_type ?? "black_and_white",
+    paper_type: book.paper_type ?? "white",
+    ink_type: book.ink_type ?? "black",
+    bleed_config: book.bleed_config ?? "no_bleed",
+    page_count_override: null,
+    reading_direction: isRtlLang ? "rtl" : "ltr",
+    target_platform: "amazon_kdp",
+    production_profile: "kdp_print_ready",
+    cover_finish: "matte",
+    include_barcode_zone: true,
+    include_proof_guides_default: false
+  });
+}
+function productionConfigToKdpSpec(config, fallbackPageCount) {
+  const effectivePages = typeof config.page_count_override === "number" && config.page_count_override >= 24 ? config.page_count_override : Math.max(1, Math.floor(fallbackPageCount || 1));
+  return {
+    book_format: config.book_format,
+    interior_type: config.interior_type,
+    paper_type: config.paper_type,
+    ink_type: config.ink_type,
+    trim_size: config.trim_size,
+    target_page_count: effectivePages,
+    bleed_config: config.bleed_config
+  };
+}
+function evaluateProductionApprovalGate(input) {
+  const blockingReasons = [];
+  const warnings = [];
+  const spec = productionConfigToKdpSpec(input.config, input.targetPageCount);
+  const kdp = evaluateKdpSpecs(spec);
+  const requireKdpStrict = input.config.target_platform === "amazon_kdp";
+  const kdpValid = !requireKdpStrict || kdp.isEligible;
+  if (!kdpValid) {
+    for (const err of kdp.errors) {
+      blockingReasons.push(`KDP configuration error: ${err.message}`);
+    }
+  } else {
+    for (const w of kdp.warnings) {
+      warnings.push(w.message);
+    }
+  }
+  if (input.config.book_format === "ebook") {
+    blockingReasons.push("Print PDF production requires Paperback or Hardcover format.");
+  }
+  const qc = input.latestQcReport;
+  const qcCreatedMs = qc ? Date.parse(qc.created_at) : 0;
+  const latestChangeMs = input.latestSourceChangeAt ? Date.parse(input.latestSourceChangeAt) : 0;
+  const hasQcReport = Boolean(qc);
+  const qcHasBlockingErrors = Boolean(
+    qc && ((qc.error_count ?? 0) > 0 || qc.readiness_status === "blocked")
+  );
+  const isQcFresh = Boolean(
+    hasQcReport && (!Number.isFinite(latestChangeMs) || latestChangeMs === 0 || qcCreatedMs + 2e3 >= latestChangeMs)
+  );
+  if (!hasQcReport) {
+    blockingReasons.push("No completed Quality Control report found. Run Quality Control first.");
+  } else if (qcHasBlockingErrors) {
+    blockingReasons.push(
+      `Latest Quality Control report (#${qc?.run_number ?? "?"}) has ${qc?.error_count ?? 0} blocking error(s). Resolve them and re-run Quality Control.`
+    );
+  } else if (!isQcFresh) {
+    blockingReasons.push(
+      "Book content, layout, or cover changed after the latest Quality Control report. Re-run Quality Control before approving."
+    );
+  }
+  const canApprove = kdpValid && input.config.book_format !== "ebook" && hasQcReport && !qcHasBlockingErrors && isQcFresh;
+  const approval = input.latestApproval;
+  const hasApproval = Boolean(approval);
+  const approvalMatchesFingerprint = Boolean(
+    approval && approval.source_fingerprint === input.sourceFingerprint
+  );
+  const approvalMatchesQc = Boolean(approval && qc && approval.qc_report_id === qc.id);
+  const isApprovalValid = Boolean(canApprove && approvalMatchesFingerprint && approvalMatchesQc);
+  const isApprovalStale = Boolean(hasApproval && !isApprovalValid);
+  if (canApprove && !hasApproval) {
+    blockingReasons.push("Explicit human production approval is required before final print export.");
+  } else if (canApprove && isApprovalStale) {
+    blockingReasons.push(
+      "Previous production approval is stale because the book, configuration, cover, or QC report changed. Re-approve before final export."
+    );
+  }
+  let state = "ready_for_final_export";
+  if (!kdpValid || input.config.book_format === "ebook") {
+    state = "config_invalid";
+  } else if (!hasQcReport) {
+    state = "qc_missing";
+  } else if (qcHasBlockingErrors) {
+    state = "qc_blocked";
+  } else if (!isQcFresh) {
+    state = "qc_stale";
+  } else if (!hasApproval) {
+    state = "awaiting_approval";
+  } else if (isApprovalStale) {
+    state = "approval_stale";
+  }
+  return {
+    state,
+    canApprove,
+    canExportFinal: isApprovalValid,
+    canExportProof: input.config.book_format !== "ebook",
+    isQcFresh,
+    isApprovalValid,
+    isApprovalStale,
+    kdpValid,
+    blockingReasons,
+    warnings,
+    latestSourceChangeAt: input.latestSourceChangeAt
+  };
+}
 
 // server/providers.ts
 import { GoogleGenAI } from "@google/genai";
@@ -5619,7 +5910,15 @@ function extractBookSpec(book) {
   };
 }
 async function generateInteriorPdf(input) {
-  const { book, pages, elementsByPage, imagesById, includeProofGuides = false } = input;
+  const {
+    book,
+    pages,
+    elementsByPage,
+    imagesById,
+    includeProofGuides = false,
+    readingDirection = "ltr",
+    creationDate
+  } = input;
   const spec = extractBookSpec(book);
   const kdp = evaluateKdpSpecs(spec);
   const warnings = [];
@@ -5641,23 +5940,26 @@ async function generateInteriorPdf(input) {
     });
   }
   const doc = await PDFDocument.create();
+  const pdfTimestamp = creationDate ?? /* @__PURE__ */ new Date("2026-01-01T00:00:00.000Z");
   doc.setTitle(normalizeLineBreaks(book.title || "MyBoo Book Interior"));
   doc.setAuthor(normalizeLineBreaks(book.author_name || ""));
   doc.setSubject(normalizeLineBreaks(book.subtitle || "Children\u2019s Book Interior PDF"));
   doc.setKeywords((book.keywords ?? []).map((kw) => normalizeLineBreaks(String(kw))));
   doc.setCreator("MyBoo Book Studio (Phase 8 PDF Engine)");
   doc.setProducer(`MyBoo Book Studio / pdf-lib + fontkit / ${KDP_RULESET_METADATA.version}`);
-  doc.setCreationDate(/* @__PURE__ */ new Date());
+  doc.setCreationDate(pdfTimestamp);
+  doc.setModificationDate(pdfTimestamp);
   const unicodeFonts = createUnicodeFontBundle(doc);
   let hasRtlText = false;
   const imageCache = /* @__PURE__ */ new Map();
   let embeddedImageCount = 0;
   let skippedImageCount = 0;
+  const blankPageNumbers = [];
   const sortedPages = [...pages].sort((a, b) => a.page_number - b.page_number);
   const renderList = sortedPages.length > 0 ? sortedPages : [{ id: "__blank__", page_number: 1, title: "Blank Page", background_spec: { backgroundColor: "#ffffff" } }];
-  const firstGeom = getPageGeometryPt(spec, 1, renderList[0].bleed_enabled);
+  const firstGeom = getMirroredPageGeometryPt(spec, 1, renderList[0].bleed_enabled, readingDirection);
   for (const pg of renderList) {
-    const geom = getPageGeometryPt(spec, pg.page_number, pg.bleed_enabled);
+    const geom = getMirroredPageGeometryPt(spec, pg.page_number, pg.bleed_enabled, readingDirection);
     const pdfPage = doc.addPage([geom.pdfWidthPt, geom.pdfHeightPt]);
     pdfPage.setMediaBox(0, 0, geom.pdfWidthPt, geom.pdfHeightPt);
     pdfPage.setBleedBox(0, 0, geom.pdfWidthPt, geom.pdfHeightPt);
@@ -5674,6 +5976,10 @@ async function generateInteriorPdf(input) {
       });
     }
     const els = [...elementsByPage[pg.id] ?? []].filter((el) => el.visible !== false).sort((a, b) => a.z_index - b.z_index);
+    const hasForegroundContent = els.some((el) => el.element_type !== "background");
+    if (!hasForegroundContent) {
+      blankPageNumbers.push(pg.page_number);
+    }
     const layoutReport = validatePageLayout({
       spec,
       pageNumber: pg.page_number,
@@ -5738,6 +6044,19 @@ async function generateInteriorPdf(input) {
             heightPt: el.height
           });
           if (img) {
+            if ((s.objectFit ?? "contain") === "cover") {
+              const imgRatio = img.width / Math.max(1, img.height);
+              const boxRatio = el.width / Math.max(1, el.height);
+              if (Math.abs(imgRatio - boxRatio) / Math.max(imgRatio, boxRatio) > 0.25) {
+                warnings.push({
+                  code: "image_cover_fit_letterboxed",
+                  severity: "info",
+                  pageNumber: pg.page_number,
+                  elementId: el.id,
+                  message: `p.${pg.page_number}: "${el.name || "Image"}" uses cover fit; PDF safely preserves full aspect ratio inside the frame without cropping or stretching.`
+                });
+              }
+            }
             drawFittedImage(pdfPage, img, x, yBottom, el.width, el.height, s.objectFit ?? "contain", opacity);
             embeddedImageCount += 1;
           } else {
@@ -6044,7 +6363,7 @@ async function generateInteriorPdf(input) {
           s.fontStyle
         );
         const textCol = parseHexColor(s.color ?? "#1F1D1A", "#1F1D1A").color;
-        const alignPref = s.textAlign ?? (hasRtlCharacters(text) ? "auto" : "left");
+        const alignPref = s.textAlign ?? (readingDirection === "rtl" || hasRtlCharacters(text) ? "auto" : "left");
         const res = await drawUnicodeWrappedText(pdfPage, text, unicodeFonts, {
           x,
           yTop,
@@ -6108,10 +6427,16 @@ async function generateInteriorPdf(input) {
     embeddedFonts: Array.from(unicodeFonts.embedded.keys()),
     hasRtlText,
     rulesetVersion: KDP_RULESET_METADATA.version,
-    warnings
+    warnings,
+    expectedWidthPt: firstGeom.pdfWidthPt,
+    expectedHeightPt: firstGeom.pdfHeightPt,
+    expectedBleedPt: firstGeom.bleedPt,
+    blankPageNumbers,
+    readingDirection
   };
 }
 async function generateCoverPdf(input) {
+  const readingDirection = input.readingDirection ?? "ltr";
   const spec = extractBookSpec(input.book);
   const geometry = computeCoverWrapGeometry(spec, input.pageCountOverride);
   const coverReport = validateCoverDesign({
@@ -6126,12 +6451,21 @@ async function generateCoverPdf(input) {
     elementId: i.elementId,
     message: i.message
   }));
+  if (readingDirection === "rtl") {
+    warnings.push({
+      code: "cover_rtl_reading_direction",
+      severity: "info",
+      message: "Book uses RTL reading direction. Full cover spread dimensions match KDP geometry; verify front/back panel placement against the official RTL cover template."
+    });
+  }
   const doc = await PDFDocument.create();
+  const pdfTimestamp = input.creationDate ?? /* @__PURE__ */ new Date("2026-01-01T00:00:00.000Z");
   doc.setTitle(normalizeLineBreaks(`${input.book.title || "Book"} \u2014 Wraparound Cover`));
   doc.setAuthor(normalizeLineBreaks(input.book.author_name || ""));
   doc.setCreator("MyBoo Book Studio (Phase 8 Cover PDF Engine)");
   doc.setProducer(`MyBoo Book Studio / pdf-lib + fontkit / ${KDP_RULESET_METADATA.version}`);
-  doc.setCreationDate(/* @__PURE__ */ new Date());
+  doc.setCreationDate(pdfTimestamp);
+  doc.setModificationDate(pdfTimestamp);
   const unicodeFonts = createUnicodeFontBundle(doc);
   let hasRtlText = false;
   const imageCache = /* @__PURE__ */ new Map();
@@ -6224,7 +6558,7 @@ async function generateCoverPdf(input) {
         s.fontWeight ?? (el.element_type === "heading" ? "700" : "400"),
         s.fontStyle
       );
-      const alignPref = s.textAlign ?? (hasRtlCharacters(txt) ? "auto" : "left");
+      const alignPref = s.textAlign ?? (readingDirection === "rtl" || hasRtlCharacters(txt) ? "auto" : "left");
       const res = await drawUnicodeWrappedText(page, txt, unicodeFonts, {
         x,
         yTop,
@@ -6308,12 +6642,475 @@ async function generateCoverPdf(input) {
     hasRtlText,
     rulesetVersion: KDP_RULESET_METADATA.version,
     warnings,
+    expectedWidthPt: geometry.fullWidthPt,
+    expectedHeightPt: geometry.fullHeightPt,
+    expectedBleedPt: geometry.edgeAllowancePt,
+    blankPageNumbers: [],
+    readingDirection,
     geometry
   };
 }
 
+// server/pdfPreflight.ts
+import { PDFDocument as PDFDocument2, PDFDict, PDFName } from "pdf-lib";
+var BOX_TOLERANCE_PT = 1.5;
+function toBoxMeasurement(box) {
+  return {
+    xPt: Math.round(box.x * 100) / 100,
+    yPt: Math.round(box.y * 100) / 100,
+    widthPt: Math.round(box.width * 100) / 100,
+    heightPt: Math.round(box.height * 100) / 100,
+    widthIn: ptToIn(box.width),
+    heightIn: ptToIn(box.height)
+  };
+}
+function collectEmbeddedFontNames(doc) {
+  const names = /* @__PURE__ */ new Set();
+  for (const page of doc.getPages()) {
+    try {
+      const resources = page.node.Resources();
+      if (!(resources instanceof PDFDict)) continue;
+      const fontDict = resources.lookup(PDFName.of("Font"));
+      if (!(fontDict instanceof PDFDict)) continue;
+      for (const [, ref] of fontDict.entries()) {
+        const fontObj = doc.context.lookup(ref);
+        if (fontObj instanceof PDFDict) {
+          const baseFont = fontObj.lookup(PDFName.of("BaseFont"));
+          if (baseFont) {
+            names.add(String(baseFont).replace(/^\//, ""));
+          }
+        }
+      }
+    } catch {
+    }
+  }
+  return Array.from(names);
+}
+async function preflightGeneratedPdf(input) {
+  const findings = [];
+  let seq = 1;
+  const push = (severity, category, code, message, extra) => {
+    findings.push({
+      id: `pf-${seq++}-${code}`,
+      code,
+      severity,
+      category,
+      message,
+      pageNumber: extra?.pageNumber,
+      elementId: extra?.elementId
+    });
+  };
+  let pdfOpensCleanly = false;
+  let actualPageCount = 0;
+  let pageSizeConsistent = true;
+  let mediaBox = null;
+  let trimBox = null;
+  let bleedBox = null;
+  let embeddedFontNames = [];
+  try {
+    if (!input.pdfBytes || input.pdfBytes.byteLength < 64) {
+      throw new Error("Generated PDF buffer is empty or truncated.");
+    }
+    const header = Buffer.from(input.pdfBytes.slice(0, 8)).toString("ascii");
+    if (!header.startsWith("%PDF-")) {
+      throw new Error("Generated file does not begin with a valid %PDF- header.");
+    }
+    const parsedDoc = await PDFDocument2.load(input.pdfBytes, { ignoreEncryption: false });
+    pdfOpensCleanly = true;
+    const pages = parsedDoc.getPages();
+    actualPageCount = pages.length;
+    if (actualPageCount !== input.expectedPageCount) {
+      push(
+        "error",
+        "page_count",
+        "page_count_mismatch",
+        `Actual PDF page count (${actualPageCount}) does not match expected (${input.expectedPageCount}).`
+      );
+    } else {
+      push(
+        "info",
+        "page_count",
+        "page_count_ok",
+        `PDF page count verified: ${actualPageCount} page${actualPageCount === 1 ? "" : "s"}.`
+      );
+    }
+    const firstPage = pages[0];
+    if (firstPage) {
+      const m0 = firstPage.getMediaBox();
+      const t0 = firstPage.getTrimBox();
+      const b0 = firstPage.getBleedBox();
+      mediaBox = toBoxMeasurement(m0);
+      trimBox = toBoxMeasurement(t0);
+      bleedBox = toBoxMeasurement(b0);
+      if (Math.abs(m0.width - input.expectedWidthPt) > BOX_TOLERANCE_PT || Math.abs(m0.height - input.expectedHeightPt) > BOX_TOLERANCE_PT) {
+        push(
+          "error",
+          "dimensions",
+          "media_box_mismatch",
+          `PDF MediaBox (${mediaBox.widthIn}" \xD7 ${mediaBox.heightIn}", ${mediaBox.widthPt}\xD7${mediaBox.heightPt} pt) does not match expected ${ptToIn(input.expectedWidthPt)}" \xD7 ${ptToIn(input.expectedHeightPt)}" (${input.expectedWidthPt}\xD7${input.expectedHeightPt} pt).`
+        );
+      } else {
+        push(
+          "info",
+          "dimensions",
+          "media_box_ok",
+          `MediaBox verified at ${mediaBox.widthIn}" \xD7 ${mediaBox.heightIn}" (${mediaBox.widthPt} \xD7 ${mediaBox.heightPt} pt).`
+        );
+      }
+      if (Math.abs(b0.width - m0.width) > BOX_TOLERANCE_PT || Math.abs(b0.height - m0.height) > BOX_TOLERANCE_PT) {
+        push(
+          "warning",
+          "boxes",
+          "bleed_box_differs",
+          `BleedBox (${bleedBox.widthPt}\xD7${bleedBox.heightPt} pt) differs from MediaBox (${mediaBox.widthPt}\xD7${mediaBox.heightPt} pt).`
+        );
+      }
+      if (typeof input.expectedBleedPt === "number") {
+        const expectedTrimW = input.expectedWidthPt - input.expectedBleedPt * 2;
+        const expectedTrimH = input.expectedHeightPt - input.expectedBleedPt * 2;
+        if (Math.abs(t0.width - expectedTrimW) > BOX_TOLERANCE_PT || Math.abs(t0.height - expectedTrimH) > BOX_TOLERANCE_PT) {
+          push(
+            "error",
+            "boxes",
+            "trim_box_mismatch",
+            `TrimBox (${trimBox.widthPt}\xD7${trimBox.heightPt} pt) does not match expected trim area (${Math.round(expectedTrimW * 100) / 100}\xD7${Math.round(expectedTrimH * 100) / 100} pt).`
+          );
+        }
+      }
+      for (let i = 1; i < pages.length; i += 1) {
+        const mi = pages[i].getMediaBox();
+        if (Math.abs(mi.width - m0.width) > BOX_TOLERANCE_PT || Math.abs(mi.height - m0.height) > BOX_TOLERANCE_PT) {
+          pageSizeConsistent = false;
+          push(
+            "error",
+            "dimensions",
+            "inconsistent_page_size",
+            `Page ${i + 1} size (${ptToIn(mi.width)}" \xD7 ${ptToIn(mi.height)}") differs from page 1 (${mediaBox.widthIn}" \xD7 ${mediaBox.heightIn}").`,
+            { pageNumber: i + 1 }
+          );
+        }
+      }
+    }
+    embeddedFontNames = collectEmbeddedFontNames(parsedDoc);
+    if (input.embeddedFonts.length > 0 && embeddedFontNames.length === 0) {
+      push(
+        "warning",
+        "fonts",
+        "font_dict_empty",
+        "No /Font entries were detected in page resource dictionaries even though fonts were prepared."
+      );
+    } else if (embeddedFontNames.length > 0) {
+      push(
+        "info",
+        "fonts",
+        "fonts_embedded_ok",
+        `Embedded ${embeddedFontNames.length} font dictionary entr${embeddedFontNames.length === 1 ? "y" : "ies"} (${embeddedFontNames.slice(0, 6).join(", ")}).`
+      );
+    }
+  } catch (err) {
+    pdfOpensCleanly = false;
+    push(
+      "error",
+      "pdf_integrity",
+      "pdf_parse_failed",
+      `Generated PDF failed binary integrity check: ${err instanceof Error ? err.message : "Could not parse PDF."}`
+    );
+  }
+  if (input.isFinalExport && input.includeProofGuides) {
+    push(
+      "error",
+      "config_consistency",
+      "proof_guides_in_final",
+      "Proof guides (trim/margin/fold overlays) must be turned OFF for final print-ready exports."
+    );
+  }
+  if (input.skippedImageCount > 0) {
+    push(
+      input.isFinalExport ? "error" : "warning",
+      "images",
+      "skipped_images",
+      `${input.skippedImageCount} image asset${input.skippedImageCount === 1 ? "" : "s"} could not be embedded in the PDF (missing file or unsupported format like WebP). Convert to PNG or JPEG before final export.`
+    );
+  }
+  if (input.exportType === "interior_pdf" && input.blankPageNumbers && input.blankPageNumbers.length > 0) {
+    const list = input.blankPageNumbers.slice(0, 12).join(", ");
+    push(
+      "warning",
+      "blank_page",
+      "blank_interior_pages",
+      `Detected ${input.blankPageNumbers.length} blank interior page${input.blankPageNumbers.length === 1 ? "" : "s"} with no visible foreground content (page${input.blankPageNumbers.length === 1 ? "" : "s"}: ${list}). Confirm this is intentional.`
+    );
+  }
+  for (const w of input.generationWarnings) {
+    const category = w.code.startsWith("cover_") ? "cover" : w.code.startsWith("kdp_") ? "config_consistency" : w.code.includes("image") || w.code.includes("dpi") || w.code.includes("webp") ? "images" : "layout";
+    push(w.severity, category, w.code, w.message, {
+      pageNumber: w.pageNumber,
+      elementId: w.elementId
+    });
+  }
+  if (input.config.reading_direction === "rtl") {
+    push(
+      "human_review",
+      "reading_direction",
+      "rtl_manual_review",
+      "Right-to-left (RTL) layout is enabled with mirrored interior gutters. Visually verify text shaping, page order, and cover panel placement in a PDF viewer and KDP Previewer."
+    );
+  } else if (input.hasRtlText) {
+    push(
+      "human_review",
+      "reading_direction",
+      "rtl_text_in_ltr_book",
+      "Right-to-left script characters were rendered inside an LTR book configuration. Verify reading direction and gutter side before final upload."
+    );
+  }
+  if (input.config.book_format === "hardcover") {
+    push(
+      "human_review",
+      "cover",
+      "hardcover_template_review",
+      'Hardcover wraparound dimensions are calculated estimates (+0.189" spine board allowance, 0.591" wrap, 0.394" hinge). Download and cross-check against the official Amazon KDP Cover Template before publishing.'
+    );
+  }
+  if (input.config.target_platform === "amazon_kdp") {
+    push(
+      "human_review",
+      "kdp_review",
+      "kdp_previewer_required",
+      "Amazon KDP Print Previewer remains the mandatory final external validation step before publishing."
+    );
+  }
+  const errors = findings.filter((f) => f.severity === "error");
+  const warnings = findings.filter((f) => f.severity === "warning");
+  const infos = findings.filter((f) => f.severity === "info");
+  const humanReview = findings.filter((f) => f.severity === "human_review");
+  const status = errors.length > 0 ? "blocked" : warnings.length > 0 ? "passed_with_warnings" : "passed";
+  return {
+    status,
+    rulesetVersion: KDP_RULESET_METADATA.version,
+    checkedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    exportType: input.exportType,
+    pdfOpensCleanly,
+    pageCount: actualPageCount,
+    expectedPageCount: input.expectedPageCount,
+    pageSizeConsistent,
+    hasEmbeddedFonts: embeddedFontNames.length > 0 || input.embeddedFonts.length > 0,
+    embeddedFontNames,
+    hasRtlText: Boolean(input.hasRtlText),
+    mediaBox,
+    trimBox,
+    bleedBox,
+    expectedWidthPt: input.expectedWidthPt,
+    expectedHeightPt: input.expectedHeightPt,
+    errors,
+    warnings,
+    infos,
+    humanReview,
+    errorCount: errors.length,
+    warningCount: warnings.length,
+    infoCount: infos.length,
+    humanReviewCount: humanReview.length,
+    disclaimer: "Automated PDF preflight validates binary integrity, dimensions, print boxes, fonts, and saved layout rules. Always run the official Amazon KDP Print Previewer before publishing."
+  };
+}
+
+// server/productionService.ts
+import crypto3 from "node:crypto";
+function computeServerSourceFingerprint(snapshot) {
+  const payload = buildCanonicalProductionPayload(snapshot);
+  return crypto3.createHash("sha256").update(payload).digest("hex");
+}
+function findLatestTimestamp(values) {
+  let maxMs = 0;
+  let maxIso = null;
+  for (const raw of values) {
+    if (!raw) continue;
+    const ms = Date.parse(raw);
+    if (Number.isFinite(ms) && ms > maxMs) {
+      maxMs = ms;
+      maxIso = raw;
+    }
+  }
+  return maxIso;
+}
+function resolveProductionConfig(book, configRow) {
+  const fallback = buildDefaultProductionConfigFromBook({
+    book_format: String(book.book_format ?? "paperback"),
+    trim_size: String(book.trim_size ?? "8.5x11"),
+    interior_type: String(book.interior_type ?? "black_and_white"),
+    paper_type: String(book.paper_type ?? "white"),
+    ink_type: String(book.ink_type ?? "black"),
+    bleed_config: String(book.bleed_config ?? "no_bleed"),
+    language: typeof book.language === "string" ? book.language : null
+  });
+  if (!configRow) return fallback;
+  const parsed = productionConfigSchema.safeParse({
+    book_format: configRow.book_format ?? fallback.book_format,
+    trim_size: configRow.trim_size ?? fallback.trim_size,
+    interior_type: configRow.interior_type ?? fallback.interior_type,
+    paper_type: configRow.paper_type ?? fallback.paper_type,
+    ink_type: configRow.ink_type ?? fallback.ink_type,
+    bleed_config: configRow.bleed_config ?? fallback.bleed_config,
+    page_count_override: configRow.page_count_override === null || configRow.page_count_override === void 0 ? null : Number(configRow.page_count_override),
+    reading_direction: configRow.reading_direction ?? fallback.reading_direction,
+    target_platform: configRow.target_platform ?? fallback.target_platform,
+    production_profile: configRow.production_profile ?? fallback.production_profile,
+    cover_finish: configRow.cover_finish ?? fallback.cover_finish,
+    include_barcode_zone: configRow.include_barcode_zone !== void 0 ? Boolean(configRow.include_barcode_zone) : fallback.include_barcode_zone,
+    include_proof_guides_default: configRow.include_proof_guides_default !== void 0 ? Boolean(configRow.include_proof_guides_default) : fallback.include_proof_guides_default
+  });
+  return parsed.success ? parsed.data : fallback;
+}
+async function loadBookProductionState(client, bookId, userId, overrideConfig) {
+  const { data: book, error: bookErr } = await client.from("books").select("*").eq("id", bookId).eq("user_id", userId).maybeSingle();
+  if (bookErr || !book) return null;
+  const [configRes, pagesRes, elementsRes, coverRes, illsRes, qcRes, approvalRes] = await Promise.all([
+    client.from("production_configs").select("*").eq("book_id", bookId).eq("user_id", userId).maybeSingle(),
+    client.from("book_pages").select("*").eq("book_id", bookId).eq("user_id", userId).order("page_number", { ascending: true }),
+    client.from("page_elements").select("*").eq("book_id", bookId).eq("user_id", userId).order("z_index", { ascending: true }),
+    client.from("book_covers").select("*").eq("book_id", bookId).eq("user_id", userId).maybeSingle(),
+    client.from("illustrations").select("id, title, sha256, updated_at, status, width_px, height_px, mime_type").eq("book_id", bookId).eq("user_id", userId),
+    client.from("validation_reports").select(
+      "id, run_number, readiness_status, error_count, warning_count, blocking_reasons, created_at, source_snapshot_meta"
+    ).eq("book_id", bookId).eq("user_id", userId).order("created_at", { ascending: false }).limit(1).maybeSingle(),
+    client.from("production_approvals").select(
+      "id, qc_report_id, source_fingerprint, ruleset_version, approval_note, approved_by_label, created_at"
+    ).eq("book_id", bookId).eq("user_id", userId).order("created_at", { ascending: false }).limit(1).maybeSingle()
+  ]);
+  const configRow = configRes?.error ? null : configRes?.data;
+  const config = overrideConfig ?? resolveProductionConfig(book, configRow);
+  const pages = Array.isArray(pagesRes?.data) ? pagesRes.data : [];
+  const elements = Array.isArray(elementsRes?.data) ? elementsRes.data : [];
+  const cover = coverRes?.data ?? null;
+  const illustrations = Array.isArray(illsRes?.data) ? illsRes.data : [];
+  const latestQcReport = qcRes?.error ? null : qcRes?.data ?? null;
+  const latestApproval = approvalRes?.error ? null : approvalRes?.data ?? null;
+  const snapshotInput = {
+    book: {
+      id: String(book.id),
+      title: String(book.title ?? ""),
+      subtitle: typeof book.subtitle === "string" ? book.subtitle : null,
+      author_name: typeof book.author_name === "string" ? book.author_name : null,
+      publisher_name: typeof book.publisher_name === "string" ? book.publisher_name : null,
+      description: typeof book.description === "string" ? book.description : null,
+      book_format: String(book.book_format ?? "paperback"),
+      interior_type: String(book.interior_type ?? "black_and_white"),
+      paper_type: String(book.paper_type ?? "white"),
+      ink_type: String(book.ink_type ?? "black"),
+      trim_size: String(book.trim_size ?? "8.5x11"),
+      target_page_count: Number(book.target_page_count ?? 24),
+      bleed_config: String(book.bleed_config ?? "no_bleed"),
+      language: typeof book.language === "string" ? book.language : null,
+      target_age_group: typeof book.target_age_group === "string" ? book.target_age_group : null
+    },
+    config,
+    pages: pages.map((p) => ({
+      id: String(p.id),
+      page_number: Number(p.page_number ?? 1),
+      revision_number: typeof p.revision_number === "number" ? p.revision_number : 1,
+      updated_at: typeof p.updated_at === "string" ? p.updated_at : null,
+      bleed_enabled: typeof p.bleed_enabled === "boolean" ? p.bleed_enabled : null,
+      background_spec: p.background_spec && typeof p.background_spec === "object" ? p.background_spec : null
+    })),
+    elements: elements.map((e) => ({
+      id: String(e.id),
+      page_id: typeof e.page_id === "string" ? e.page_id : null,
+      element_type: String(e.element_type ?? "text"),
+      z_index: Number(e.z_index ?? 0),
+      x: Number(e.x ?? 0),
+      y: Number(e.y ?? 0),
+      width: Number(e.width ?? 100),
+      height: Number(e.height ?? 40),
+      rotation: Number(e.rotation ?? 0),
+      visible: e.visible !== false,
+      illustration_id: typeof e.illustration_id === "string" ? e.illustration_id : null,
+      content: e.content && typeof e.content === "object" ? e.content : {},
+      style: e.style && typeof e.style === "object" ? e.style : {}
+    })),
+    cover: cover ? {
+      id: typeof cover.id === "string" ? cover.id : null,
+      revision_number: typeof cover.revision_number === "number" ? cover.revision_number : null,
+      updated_at: typeof cover.updated_at === "string" ? cover.updated_at : null,
+      finish: typeof cover.finish === "string" ? cover.finish : null,
+      include_barcode_zone: Boolean(cover.include_barcode_zone ?? true),
+      page_count_override: typeof cover.page_count_override === "number" ? cover.page_count_override : null,
+      background_spec: cover.background_spec && typeof cover.background_spec === "object" ? cover.background_spec : null,
+      elements: Array.isArray(cover.elements) ? cover.elements : []
+    } : null,
+    illustrations: illustrations.map((i) => ({
+      id: String(i.id),
+      sha256: typeof i.sha256 === "string" ? i.sha256 : null,
+      updated_at: typeof i.updated_at === "string" ? i.updated_at : null,
+      status: typeof i.status === "string" ? i.status : null,
+      width_px: typeof i.width_px === "number" ? i.width_px : null,
+      height_px: typeof i.height_px === "number" ? i.height_px : null
+    }))
+  };
+  const sourceFingerprint = computeServerSourceFingerprint(snapshotInput);
+  const sourceRefs = buildProductionSourceRefs(snapshotInput, {
+    bookUpdatedAt: typeof book.updated_at === "string" ? book.updated_at : null,
+    qcReportId: latestQcReport?.id ?? null,
+    qcRunNumber: latestQcReport?.run_number ?? null
+  });
+  const allTimestamps = [
+    typeof book.updated_at === "string" ? book.updated_at : null,
+    typeof configRow?.updated_at === "string" ? configRow.updated_at : null,
+    typeof cover?.updated_at === "string" ? cover.updated_at : null,
+    ...pages.map((p) => typeof p.updated_at === "string" ? p.updated_at : null),
+    ...elements.map((e) => typeof e.updated_at === "string" ? e.updated_at : null),
+    ...illustrations.map((i) => typeof i.updated_at === "string" ? i.updated_at : null)
+  ];
+  const latestSourceChangeAt = findLatestTimestamp(allTimestamps);
+  const deterministicDate = deriveDeterministicPdfDate(allTimestamps);
+  const effectivePageCount = typeof config.page_count_override === "number" && config.page_count_override >= 24 ? config.page_count_override : Number(book.target_page_count ?? Math.max(24, pages.length || 24));
+  const kdpEvaluation = evaluateKdpSpecs(
+    productionConfigToKdpSpec(config, effectivePageCount)
+  );
+  const gate = evaluateProductionApprovalGate({
+    config,
+    targetPageCount: effectivePageCount,
+    sourceFingerprint,
+    latestSourceChangeAt,
+    latestQcReport,
+    latestApproval
+  });
+  return {
+    book,
+    config,
+    configPersisted: Boolean(configRow),
+    configUpdatedAt: typeof configRow?.updated_at === "string" ? configRow.updated_at : null,
+    pages,
+    elements,
+    cover,
+    illustrations,
+    latestQcReport,
+    latestApproval,
+    sourceFingerprint,
+    sourceRefs,
+    latestSourceChangeAt,
+    deterministicDate,
+    kdpEvaluation,
+    gate
+  };
+}
+function isExportOutdated(exportRow, currentFingerprint, latestSourceChangeAt) {
+  if (exportRow.ruleset_version && exportRow.ruleset_version !== KDP_RULESET_METADATA.version) {
+    return true;
+  }
+  if (typeof exportRow.source_fingerprint === "string" && exportRow.source_fingerprint.length > 0) {
+    return exportRow.source_fingerprint !== currentFingerprint;
+  }
+  if (latestSourceChangeAt && exportRow.created_at) {
+    const expMs = Date.parse(exportRow.created_at);
+    const chgMs = Date.parse(latestSourceChangeAt);
+    if (Number.isFinite(expMs) && Number.isFinite(chgMs) && chgMs > expMs + 2e3) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // server/app.ts
-var planPageIdParamSchema = z7.string().trim().min(1).max(120);
+var planPageIdParamSchema = z8.string().trim().min(1).max(120);
 function isAllowedOrigin(origin, host, appUrl) {
   if (!origin) return true;
   try {
@@ -8112,7 +8909,7 @@ function createApiApp(deps = {}) {
           return;
         }
       }
-      let versionGroupId = crypto3.randomUUID();
+      let versionGroupId = crypto4.randomUUID();
       let nextVersion = 1;
       if (parsed.data.parent_illustration_id) {
         const { data: parent } = await client.from("illustrations").select("id, version_group_id, version_number").eq("id", parsed.data.parent_illustration_id).eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
@@ -8289,7 +9086,7 @@ function createApiApp(deps = {}) {
         }
         charRefRow = cr;
       }
-      let versionGroupId = crypto3.randomUUID();
+      let versionGroupId = crypto4.randomUUID();
       let nextVersion = 1;
       let referenceImage = null;
       const liveCfg = getServerConfig();
@@ -8794,7 +9591,7 @@ function createApiApp(deps = {}) {
     for (let i = 0; i < parsed.data.elements.length; i += 1) {
       const el = parsed.data.elements[i];
       const { data: savedEl } = await client.from("page_elements").insert({
-        id: el.id ?? crypto3.randomUUID(),
+        id: el.id ?? crypto4.randomUUID(),
         page_id: page.id,
         book_id: idParsed.data,
         user_id: req.user.id,
@@ -8980,7 +9777,7 @@ function createApiApp(deps = {}) {
       }
       const normalizedEls = parsed.data.elements.map((el, idx) => ({
         ...el,
-        id: el.id ?? crypto3.randomUUID(),
+        id: el.id ?? crypto4.randomUUID(),
         z_index: Number.isInteger(el.z_index) ? el.z_index : idx
       }));
       const geom = getPageGeometryPt(
@@ -9266,48 +10063,50 @@ function createApiApp(deps = {}) {
     }
     res.json({ ok: true });
   });
-  const localPdfRequestSchema = z7.object({
-    export_type: z7.enum(["interior_pdf", "cover_pdf"]),
-    include_proof_guides: z7.boolean().optional().default(false),
-    page_count_override: z7.number().int().min(24).max(828).nullable().optional(),
-    book: z7.object({
-      title: z7.string().trim().min(1).max(200),
-      subtitle: z7.string().max(300).optional(),
-      description: z7.string().max(2e3).optional(),
-      author_name: z7.string().max(160).optional(),
-      publisher_name: z7.string().max(160).optional(),
-      keywords: z7.array(z7.string().max(80)).max(20).optional(),
-      book_format: z7.enum(["paperback", "hardcover", "ebook"]),
-      interior_type: z7.enum(["black_and_white", "standard_color", "premium_color"]),
-      paper_type: z7.enum(["white", "cream"]),
-      ink_type: z7.enum(["black", "color"]),
-      trim_size: z7.string().min(1).max(40),
-      target_page_count: z7.number().int().min(24).max(828),
-      bleed_config: z7.enum(["no_bleed", "bleed"])
+  const localPdfRequestSchema = z8.object({
+    export_type: z8.enum(["interior_pdf", "cover_pdf"]),
+    include_proof_guides: z8.boolean().optional().default(false),
+    page_count_override: z8.number().int().min(24).max(828).nullable().optional(),
+    reading_direction: readingDirectionEnum.optional().default("ltr"),
+    creation_date: z8.string().datetime().optional(),
+    book: z8.object({
+      title: z8.string().trim().min(1).max(200),
+      subtitle: z8.string().max(300).optional(),
+      description: z8.string().max(2e3).optional(),
+      author_name: z8.string().max(160).optional(),
+      publisher_name: z8.string().max(160).optional(),
+      keywords: z8.array(z8.string().max(80)).max(20).optional(),
+      book_format: z8.enum(["paperback", "hardcover", "ebook"]),
+      interior_type: z8.enum(["black_and_white", "standard_color", "premium_color"]),
+      paper_type: z8.enum(["white", "cream"]),
+      ink_type: z8.enum(["black", "color"]),
+      trim_size: z8.string().min(1).max(40),
+      target_page_count: z8.number().int().min(24).max(828),
+      bleed_config: z8.enum(["no_bleed", "bleed"])
     }),
-    pages: z7.array(
-      z7.object({
-        id: z7.string().min(1).max(120),
-        page_number: z7.number().int().min(1).max(828),
-        title: z7.string().max(200).optional(),
-        bleed_enabled: z7.boolean().nullable().optional(),
-        background_spec: z7.record(z7.string(), z7.unknown()).nullable().optional()
+    pages: z8.array(
+      z8.object({
+        id: z8.string().min(1).max(120),
+        page_number: z8.number().int().min(1).max(828),
+        title: z8.string().max(200).optional(),
+        bleed_enabled: z8.boolean().nullable().optional(),
+        background_spec: z8.record(z8.string(), z8.unknown()).nullable().optional()
       })
     ).max(828).optional().default([]),
-    elementsByPage: z7.record(z7.string(), z7.array(z7.record(z7.string(), z7.unknown()))).optional().default({}),
-    cover: z7.object({
+    elementsByPage: z8.record(z8.string(), z8.array(z8.record(z8.string(), z8.unknown()))).optional().default({}),
+    cover: z8.object({
       background_spec: coverBackgroundSchema.optional(),
-      elements: z7.array(coverElementSchema).max(120).optional(),
-      include_barcode_zone: z7.boolean().optional()
+      elements: z8.array(coverElementSchema).max(120).optional(),
+      include_barcode_zone: z8.boolean().optional()
     }).optional(),
-    images: z7.array(
-      z7.object({
-        id: z7.string().min(1).max(120),
-        mimeType: z7.string().min(1).max(80),
-        base64: z7.string().min(1).max(15e6),
-        widthPx: z7.number().int().positive().nullable().optional(),
-        heightPx: z7.number().int().positive().nullable().optional(),
-        title: z7.string().max(160).optional()
+    images: z8.array(
+      z8.object({
+        id: z8.string().min(1).max(120),
+        mimeType: z8.string().min(1).max(80),
+        base64: z8.string().min(1).max(15e6),
+        widthPx: z8.number().int().positive().nullable().optional(),
+        heightPx: z8.number().int().positive().nullable().optional(),
+        title: z8.string().max(160).optional()
       })
     ).max(40).optional().default([])
   }).strict();
@@ -9595,6 +10394,223 @@ function createApiApp(deps = {}) {
       res.json(data);
     }
   );
+  app.get("/api/books/:id/production/overview", auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const state = await loadBookProductionState(client, idParsed.data, req.user.id);
+    if (!state) {
+      res.status(404).json({ error: "not_found", message: "Book not found." });
+      return;
+    }
+    const { data: exportRows } = await client.from("exports").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).order("created_at", { ascending: false });
+    const exportsHistory = (Array.isArray(exportRows) ? exportRows : []).map((row) => ({
+      ...row,
+      is_outdated: isExportOutdated(
+        row,
+        state.sourceFingerprint,
+        state.latestSourceChangeAt
+      ),
+      signed_url: null
+    }));
+    const effPageCount = typeof state.config.page_count_override === "number" && state.config.page_count_override >= 24 ? state.config.page_count_override : Number(state.book.target_page_count ?? Math.max(24, state.pages.length || 24));
+    const coverGeom = computeCoverWrapGeometry(
+      productionConfigToKdpSpec(state.config, effPageCount),
+      state.config.page_count_override
+    );
+    res.json({
+      book: {
+        id: state.book.id,
+        title: state.book.title,
+        subtitle: state.book.subtitle ?? "",
+        author_name: state.book.author_name ?? "",
+        language: state.book.language ?? "",
+        target_page_count: state.book.target_page_count,
+        trim_size: state.book.trim_size,
+        book_format: state.book.book_format,
+        bleed_config: state.book.bleed_config,
+        updated_at: state.book.updated_at ?? null
+      },
+      config: state.config,
+      configPersisted: state.configPersisted,
+      configUpdatedAt: state.configUpdatedAt,
+      kdpEvaluation: state.kdpEvaluation,
+      coverGeometry: coverGeom,
+      ruleset: KDP_RULESET_METADATA,
+      sourceFingerprint: state.sourceFingerprint,
+      sourceRefs: state.sourceRefs,
+      latestSourceChangeAt: state.latestSourceChangeAt,
+      latestQcReport: state.latestQcReport,
+      latestApproval: state.latestApproval,
+      gate: state.gate,
+      interiorSummary: {
+        pageCount: state.pages.length,
+        elementCount: state.elements.length,
+        illustrationCount: state.illustrations.length,
+        latestExport: exportsHistory.find((e) => e.export_type === "interior_pdf") ?? null
+      },
+      coverSummary: {
+        hasSavedCover: Boolean(state.cover),
+        revisionNumber: typeof state.cover?.revision_number === "number" ? state.cover.revision_number : null,
+        updatedAt: typeof state.cover?.updated_at === "string" ? state.cover.updated_at : null,
+        latestExport: exportsHistory.find((e) => e.export_type === "cover_pdf") ?? null
+      },
+      exports: exportsHistory,
+      disclaimer: "Amazon KDP Print Previewer remains the mandatory final external validation step before publishing. Hardcover wraparound dimensions are calculated estimates."
+    });
+  });
+  app.put("/api/books/:id/production/config", writeLimiter, auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const parsed = productionConfigSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "validation_failed", issues: parsed.error.flatten().fieldErrors });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { data: book } = await client.from("books").select("id, target_page_count").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+    if (!book) {
+      res.status(404).json({ error: "not_found", message: "Book not found." });
+      return;
+    }
+    const cfgInput = parsed.data;
+    const effPages = typeof cfgInput.page_count_override === "number" && cfgInput.page_count_override >= 24 ? cfgInput.page_count_override : Number(book.target_page_count ?? 24);
+    const kdpEval = evaluateKdpSpecs(productionConfigToKdpSpec(cfgInput, effPages));
+    if (cfgInput.target_platform === "amazon_kdp" && !kdpEval.isEligible) {
+      res.status(422).json({
+        error: "unsupported_production_config",
+        message: "Selected production configuration is not supported under Amazon KDP print rules.",
+        kdpEvaluation: kdpEval
+      });
+      return;
+    }
+    const { data: saved, error: upsertErr } = await client.from("production_configs").upsert(
+      {
+        book_id: idParsed.data,
+        user_id: req.user.id,
+        book_format: cfgInput.book_format,
+        trim_size: cfgInput.trim_size,
+        interior_type: cfgInput.interior_type,
+        paper_type: cfgInput.paper_type,
+        ink_type: cfgInput.ink_type,
+        bleed_config: cfgInput.bleed_config,
+        page_count_override: cfgInput.page_count_override ?? null,
+        reading_direction: cfgInput.reading_direction,
+        target_platform: cfgInput.target_platform,
+        production_profile: cfgInput.production_profile,
+        cover_finish: cfgInput.cover_finish,
+        include_barcode_zone: cfgInput.include_barcode_zone,
+        include_proof_guides_default: cfgInput.include_proof_guides_default
+      },
+      { onConflict: "book_id" }
+    ).select("*").single();
+    if (upsertErr || !saved) {
+      res.status(500).json({
+        error: "config_save_failed",
+        message: upsertErr?.message || "Could not save production configuration. Ensure migration 0009 is applied."
+      });
+      return;
+    }
+    const refreshed = await loadBookProductionState(client, idParsed.data, req.user.id, cfgInput);
+    res.json({
+      config: cfgInput,
+      saved,
+      kdpEvaluation: kdpEval,
+      sourceFingerprint: refreshed?.sourceFingerprint ?? null,
+      gate: refreshed?.gate ?? null
+    });
+  });
+  app.post("/api/books/:id/production/approve", writeLimiter, auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const parsed = productionApprovalRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: "validation_failed",
+        message: "Explicit human review and KDP Previewer acknowledgments are required.",
+        issues: parsed.error.flatten().fieldErrors
+      });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const state = await loadBookProductionState(client, idParsed.data, req.user.id);
+    if (!state) {
+      res.status(404).json({ error: "not_found", message: "Book not found." });
+      return;
+    }
+    if (!state.gate.canApprove || !state.latestQcReport) {
+      const code = !state.gate.kdpValid ? "unsupported_production_config" : !state.latestQcReport ? "qc_report_required" : (state.latestQcReport.error_count ?? 0) > 0 || state.latestQcReport.readiness_status === "blocked" ? "qc_blocking_errors" : "qc_report_stale";
+      res.status(409).json({
+        error: code,
+        message: state.gate.blockingReasons[0] ?? "Book is not ready for production approval.",
+        gate: state.gate
+      });
+      return;
+    }
+    if (parsed.data.qc_report_id && parsed.data.qc_report_id !== state.latestQcReport.id) {
+      res.status(409).json({
+        error: "qc_report_stale",
+        message: "A newer Quality Control report exists. Review the latest report before approving."
+      });
+      return;
+    }
+    const { data: approval, error: insertErr } = await client.from("production_approvals").insert({
+      book_id: idParsed.data,
+      user_id: req.user.id,
+      qc_report_id: state.latestQcReport.id,
+      source_fingerprint: state.sourceFingerprint,
+      production_config_snapshot: state.config,
+      source_refs: state.sourceRefs,
+      ruleset_version: KDP_RULESET_METADATA.version,
+      approval_note: parsed.data.approval_note ?? "",
+      approved_by_label: req.user.email ?? req.user.id
+    }).select("*").single();
+    if (insertErr || !approval) {
+      res.status(500).json({
+        error: "approval_failed",
+        message: insertErr?.message || "Could not record production approval. Ensure migration 0009 is applied."
+      });
+      return;
+    }
+    await client.from("project_activities").insert({
+      book_id: idParsed.data,
+      user_id: req.user.id,
+      action: "Production approved for final export",
+      summary: `Approved against QC report #${state.latestQcReport.run_number ?? "?"} (${KDP_RULESET_METADATA.version})`,
+      metadata: {
+        approval_id: approval.id,
+        qc_report_id: state.latestQcReport.id,
+        source_fingerprint: state.sourceFingerprint
+      }
+    });
+    const refreshed = await loadBookProductionState(client, idParsed.data, req.user.id);
+    res.status(201).json({
+      approval,
+      gate: refreshed?.gate ?? null,
+      sourceFingerprint: state.sourceFingerprint
+    });
+  });
   app.get("/api/books/:id/exports", auth, async (req, res) => {
     const idParsed = uuidParamSchema.safeParse(req.params.id);
     if (!idParsed.success) {
@@ -9606,8 +10622,8 @@ function createApiApp(deps = {}) {
       res.status(503).json({ error: "supabase_not_configured" });
       return;
     }
-    const { data: book } = await client.from("books").select("id").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
-    if (!book) {
+    const state = await loadBookProductionState(client, idParsed.data, req.user.id);
+    if (!state) {
       res.status(404).json({ error: "not_found", message: "Book not found." });
       return;
     }
@@ -9623,9 +10639,62 @@ function createApiApp(deps = {}) {
         const { data: signed } = await client.storage.from(cfg.exportsBucket).createSignedUrl(row.storage_path, 3600);
         signedUrl = signed?.signedUrl ?? null;
       }
-      exportsWithUrls.push({ ...row, signed_url: signedUrl });
+      exportsWithUrls.push({
+        ...row,
+        signed_url: signedUrl,
+        is_outdated: isExportOutdated(
+          row,
+          state.sourceFingerprint,
+          state.latestSourceChangeAt
+        )
+      });
     }
-    res.json({ exports: exportsWithUrls });
+    res.json({ exports: exportsWithUrls, sourceFingerprint: state.sourceFingerprint });
+  });
+  app.get("/api/books/:id/exports/:exportId/download", auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    const expParsed = uuidParamSchema.safeParse(req.params.exportId);
+    if (!idParsed.success || !expParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { data: row, error } = await client.from("exports").select("*").eq("id", expParsed.data).eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+    if (error || !row) {
+      res.status(404).json({ error: "not_found", message: "Export record not found." });
+      return;
+    }
+    if (row.status !== "completed" || !row.storage_path) {
+      res.status(409).json({
+        error: "export_not_downloadable",
+        message: row.error_message || `Export is in status "${row.status}" and has no downloadable PDF.`
+      });
+      return;
+    }
+    const expectedPrefix = `${req.user.id}/${idParsed.data}/`;
+    if (typeof row.storage_path !== "string" || !row.storage_path.startsWith(expectedPrefix)) {
+      res.status(403).json({ error: "forbidden_storage_path", message: "Export path failed ownership check." });
+      return;
+    }
+    const { data: signed, error: signErr } = await client.storage.from(cfg.exportsBucket).createSignedUrl(row.storage_path, 900);
+    if (signErr || !signed?.signedUrl) {
+      res.status(502).json({
+        error: "signed_url_failed",
+        message: "Could not generate authorized download link for this PDF."
+      });
+      return;
+    }
+    res.json({
+      exportId: row.id,
+      fileName: row.file_name || `${row.export_type}-v${row.version_number}.pdf`,
+      signedUrl: signed.signedUrl,
+      expiresInSeconds: 900,
+      checksumSha256: row.checksum_sha256 ?? null
+    });
   });
   app.post("/api/books/:id/exports", writeLimiter, auth, async (req, res) => {
     const idParsed = uuidParamSchema.safeParse(req.params.id);
@@ -9633,7 +10702,7 @@ function createApiApp(deps = {}) {
       res.status(400).json({ error: "invalid_id" });
       return;
     }
-    const parsed = pdfExportRequestSchema.safeParse(req.body);
+    const parsed = productionExportRequestSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: "validation_failed", issues: parsed.error.flatten().fieldErrors });
       return;
@@ -9643,25 +10712,124 @@ function createApiApp(deps = {}) {
       res.status(503).json({ error: "supabase_not_configured" });
       return;
     }
-    const { data: book, error: bookError } = await client.from("books").select("*").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
-    if (bookError || !book) {
+    const state = await loadBookProductionState(client, idParsed.data, req.user.id);
+    if (!state) {
       res.status(404).json({ error: "not_found", message: "Book not found." });
       return;
     }
-    const { export_type, include_proof_guides, page_count_override } = parsed.data;
-    const { data: prevExports } = await client.from("exports").select("version_number").eq("book_id", idParsed.data).eq("user_id", req.user.id).eq("export_type", export_type).order("version_number", { ascending: false }).limit(1);
-    const nextVersion = (prevExports?.[0]?.version_number ?? 0) + 1;
-    const fileName = slugifyExportFileName(book.title, export_type, nextVersion);
-    const storagePath = `${req.user.id}/${idParsed.data}/exports/${export_type}-v${nextVersion}.pdf`;
+    const {
+      export_type,
+      mode,
+      include_proof_guides,
+      page_count_override,
+      reading_direction
+    } = parsed.data;
+    const isFinal = mode === "final";
+    const effectiveReadingDirection = reading_direction ?? state.config.reading_direction;
+    const effectiveConfig = {
+      ...state.config,
+      reading_direction: effectiveReadingDirection,
+      ...page_count_override !== void 0 ? { page_count_override } : {}
+    };
+    if (isFinal) {
+      if (include_proof_guides) {
+        res.status(422).json({
+          error: "proof_guides_in_final",
+          message: "Turn off proof guide overlays before generating a final print-ready export."
+        });
+        return;
+      }
+      if (!state.gate.canExportFinal) {
+        const errorCode = state.gate.state === "config_invalid" ? "unsupported_production_config" : state.gate.state === "qc_missing" ? "qc_report_required" : state.gate.state === "qc_blocked" ? "qc_blocking_errors" : state.gate.state === "qc_stale" ? "qc_report_stale" : state.gate.state === "approval_stale" ? "approval_stale" : "production_approval_required";
+        res.status(409).json({
+          error: errorCode,
+          message: state.gate.blockingReasons[0] ?? "Final export is blocked until Quality Control passes and human approval is recorded.",
+          gate: state.gate
+        });
+        return;
+      }
+    }
+    const book = state.book;
+    const bookSpecForPdf = {
+      ...bookToPdfInput(book),
+      book_format: effectiveConfig.book_format,
+      interior_type: effectiveConfig.interior_type,
+      paper_type: effectiveConfig.paper_type,
+      ink_type: effectiveConfig.ink_type,
+      trim_size: effectiveConfig.trim_size,
+      bleed_config: effectiveConfig.bleed_config,
+      target_page_count: typeof effectiveConfig.page_count_override === "number" && effectiveConfig.page_count_override >= 24 ? effectiveConfig.page_count_override : Number(book.target_page_count ?? 24)
+    };
+    const createdFromRevision = export_type === "cover_pdf" && typeof state.cover?.revision_number === "number" ? state.cover.revision_number : null;
+    let reservedRow = null;
+    let nextVersion = 1;
+    let storagePath = "";
+    const rpcStart = await client.rpc("start_production_export", {
+      p_book_id: idParsed.data,
+      p_export_type: export_type,
+      p_trim_size: effectiveConfig.trim_size,
+      p_production_config: effectiveConfig,
+      p_source_fingerprint: state.sourceFingerprint,
+      p_source_refs: state.sourceRefs,
+      p_qc_report_id: state.latestQcReport?.id ?? null,
+      p_approval_id: isFinal ? state.latestApproval?.id ?? null : null,
+      p_is_final: isFinal,
+      p_ruleset_version: KDP_RULESET_METADATA.version,
+      p_created_from_revision: createdFromRevision
+    });
+    if (!rpcStart.error && rpcStart.data) {
+      reservedRow = rpcStart.data;
+      nextVersion = Number(reservedRow.version_number ?? 1);
+      storagePath = String(
+        reservedRow.storage_path ?? `${req.user.id}/${idParsed.data}/exports/${export_type}-v${nextVersion}.pdf`
+      );
+    } else {
+      const { data: prevExports } = await client.from("exports").select("version_number").eq("book_id", idParsed.data).eq("user_id", req.user.id).eq("export_type", export_type).order("version_number", { ascending: false }).limit(1);
+      nextVersion = (prevExports?.[0]?.version_number ?? 0) + 1;
+      storagePath = `${req.user.id}/${idParsed.data}/exports/${export_type}-v${nextVersion}.pdf`;
+    }
+    const fileName = slugifyExportFileName(
+      String(book.title ?? "myboo-book"),
+      export_type,
+      nextVersion
+    );
+    const recordFailure = async (stage, message, extra) => {
+      const payload = {
+        file_name: fileName,
+        status: "failed",
+        failed_stage: stage,
+        error_message: message,
+        ...extra?.preflightReport ? { preflight_report: extra.preflightReport } : {},
+        ...extra?.validationReport ? { validation_report: extra.validationReport } : {}
+      };
+      if (reservedRow?.id) {
+        await client.from("exports").update(payload).eq("id", String(reservedRow.id)).eq("user_id", req.user.id);
+      } else {
+        await client.from("exports").insert({
+          book_id: idParsed.data,
+          user_id: req.user.id,
+          export_type,
+          version_number: nextVersion,
+          storage_path: storagePath,
+          trim_size: effectiveConfig.trim_size,
+          ruleset_version: KDP_RULESET_METADATA.version,
+          created_from_revision: createdFromRevision,
+          production_config: effectiveConfig,
+          source_fingerprint: state.sourceFingerprint,
+          source_refs: state.sourceRefs,
+          qc_report_id: state.latestQcReport?.id ?? null,
+          approval_id: isFinal ? state.latestApproval?.id ?? null : null,
+          is_final: isFinal,
+          ...payload
+        });
+      }
+    };
     try {
       let result;
-      let createdFromRevision = null;
       if (export_type === "interior_pdf") {
-        const { data: pages } = await client.from("book_pages").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).order("page_number", { ascending: true });
-        const { data: elements } = await client.from("page_elements").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).order("z_index", { ascending: true });
         const elementsByPage = {};
         const neededIds = /* @__PURE__ */ new Set();
-        for (const el of Array.isArray(elements) ? elements : []) {
+        for (const el of state.elements) {
           const pid = String(el.page_id ?? "");
           if (!elementsByPage[pid]) elementsByPage[pid] = [];
           elementsByPage[pid].push(el);
@@ -9671,33 +10839,33 @@ function createApiApp(deps = {}) {
         }
         const imagesById = await downloadImagesById(client, idParsed.data, neededIds);
         result = await generateInteriorPdf({
-          book: bookToPdfInput(book),
-          pages: Array.isArray(pages) ? pages : [],
+          book: bookSpecForPdf,
+          pages: state.pages,
           elementsByPage,
           imagesById,
-          includeProofGuides: include_proof_guides
+          includeProofGuides: include_proof_guides,
+          readingDirection: effectiveReadingDirection,
+          creationDate: state.deterministicDate
         });
       } else {
-        const { data: cover } = await client.from("book_covers").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
-        const spec = bookToKdpSpec(book);
-        const effOverride = page_count_override ?? cover?.page_count_override ?? null;
-        const geom = computeCoverWrapGeometry(spec, effOverride);
-        const bgSpec = cover?.background_spec ?? {
+        const effOverride = effectiveConfig.page_count_override ?? state.cover?.page_count_override ?? null;
+        const specForCover = productionConfigToKdpSpec(effectiveConfig, bookSpecForPdf.target_page_count);
+        const geom = computeCoverWrapGeometry(specForCover, effOverride);
+        const bgSpec = state.cover?.background_spec ?? {
           front: "#FAF7F1",
           spine: "#1F1D1A",
           back: "#FAF7F1"
         };
-        const coverElements = Array.isArray(cover?.elements) && cover.elements.length > 0 ? cover.elements : createDefaultCoverElements(
+        const coverElements = Array.isArray(state.cover?.elements) && state.cover.elements.length > 0 ? state.cover.elements : createDefaultCoverElements(
           {
-            title: book.title,
-            subtitle: book.subtitle ?? "",
-            description: book.description ?? "",
-            author_name: book.author_name ?? "",
-            publisher_name: book.publisher_name ?? ""
+            title: String(book.title ?? ""),
+            subtitle: String(book.subtitle ?? ""),
+            description: String(book.description ?? ""),
+            author_name: String(book.author_name ?? ""),
+            publisher_name: String(book.publisher_name ?? "")
           },
           geom
         );
-        createdFromRevision = typeof cover?.revision_number === "number" ? cover.revision_number : null;
         const neededIds = /* @__PURE__ */ new Set();
         for (const el of coverElements) {
           if (typeof el.illustration_id === "string" && el.illustration_id) {
@@ -9706,68 +10874,127 @@ function createApiApp(deps = {}) {
         }
         const imagesById = await downloadImagesById(client, idParsed.data, neededIds);
         result = await generateCoverPdf({
-          book: bookToPdfInput(book),
+          book: bookSpecForPdf,
           backgroundSpec: bgSpec,
           elements: coverElements,
-          includeBarcodeZone: cover ? Boolean(cover.include_barcode_zone) : true,
+          includeBarcodeZone: state.cover ? Boolean(state.cover.include_barcode_zone) : effectiveConfig.include_barcode_zone,
           pageCountOverride: effOverride,
           imagesById,
-          includeProofGuides: include_proof_guides
+          includeProofGuides: include_proof_guides,
+          readingDirection: effectiveReadingDirection,
+          creationDate: state.deterministicDate
         });
       }
-      const { error: uploadError } = await client.storage.from(cfg.exportsBucket).upload(storagePath, result.pdfBytes, {
-        contentType: "application/pdf",
-        upsert: true
+      const preflight = await preflightGeneratedPdf({
+        pdfBytes: result.pdfBytes,
+        exportType: export_type,
+        config: effectiveConfig,
+        expectedPageCount: result.pageCount,
+        expectedWidthPt: result.expectedWidthPt ?? Math.round(result.widthIn * 72 * 100) / 100,
+        expectedHeightPt: result.expectedHeightPt ?? Math.round(result.heightIn * 72 * 100) / 100,
+        expectedBleedPt: result.expectedBleedPt,
+        embeddedFonts: result.embeddedFonts,
+        skippedImageCount: result.skippedImageCount,
+        generationWarnings: result.warnings,
+        blankPageNumbers: result.blankPageNumbers,
+        hasRtlText: result.hasRtlText,
+        includeProofGuides: include_proof_guides,
+        isFinalExport: isFinal
       });
-      if (uploadError) {
-        res.status(502).json({
-          error: "storage_upload_failed",
-          message: "Generated PDF could not be uploaded to private export storage."
+      const validationReport = {
+        warnings: result.warnings,
+        width_in: result.widthIn,
+        height_in: result.heightIn,
+        embedded_image_count: result.embeddedImageCount,
+        skipped_image_count: result.skippedImageCount,
+        include_proof_guides,
+        reading_direction: effectiveReadingDirection,
+        mode: isFinal ? "final" : "proof"
+      };
+      if (isFinal && preflight.status === "blocked") {
+        const blockMsg = preflight.errors[0]?.message ?? "Generated PDF failed preflight validation and cannot be marked final.";
+        await recordFailure("preflight", blockMsg, {
+          preflightReport: preflight,
+          validationReport
+        });
+        res.status(422).json({
+          error: "preflight_blocked",
+          message: blockMsg,
+          preflight
         });
         return;
       }
-      const { data: inserted, error: insertError } = await client.from("exports").insert({
-        book_id: idParsed.data,
-        user_id: req.user.id,
-        export_type,
-        version_number: nextVersion,
+      const { error: uploadError } = await client.storage.from(cfg.exportsBucket).upload(storagePath, result.pdfBytes, {
+        contentType: "application/pdf",
+        upsert: false
+      });
+      if (uploadError) {
+        const msg = "Generated PDF could not be uploaded to private export storage.";
+        await recordFailure("storage_upload", msg, {
+          preflightReport: preflight,
+          validationReport
+        });
+        res.status(502).json({ error: "storage_upload_failed", message: msg, preflight });
+        return;
+      }
+      const finalFields = {
         file_name: fileName,
         storage_path: storagePath,
         page_count: result.pageCount,
-        trim_size: book.trim_size,
+        trim_size: effectiveConfig.trim_size,
         file_size_bytes: result.fileSizeBytes,
         checksum_sha256: result.sha256,
         ruleset_version: result.rulesetVersion,
         created_from_revision: createdFromRevision,
-        validation_report: {
-          warnings: result.warnings,
-          width_in: result.widthIn,
-          height_in: result.heightIn,
-          embedded_image_count: result.embeddedImageCount,
-          skipped_image_count: result.skippedImageCount,
-          include_proof_guides
-        },
-        status: "completed"
+        production_config: effectiveConfig,
+        source_fingerprint: state.sourceFingerprint,
+        source_refs: state.sourceRefs,
+        qc_report_id: state.latestQcReport?.id ?? null,
+        approval_id: isFinal ? state.latestApproval?.id ?? null : null,
+        preflight_report: preflight,
+        validation_report: validationReport,
+        is_final: isFinal,
+        status: "completed",
+        failed_stage: null,
+        error_message: null,
+        completed_at: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      const saveRes = reservedRow?.id ? await client.from("exports").update(finalFields).eq("id", String(reservedRow.id)).eq("user_id", req.user.id).select("*").single() : await client.from("exports").insert({
+        book_id: idParsed.data,
+        user_id: req.user.id,
+        export_type,
+        version_number: nextVersion,
+        ...finalFields
       }).select("*").single();
-      if (insertError || !inserted) {
+      if (saveRes.error || !saveRes.data) {
         res.status(500).json({ error: "record_failed", message: "PDF uploaded but export record could not be saved." });
         return;
       }
+      const inserted = saveRes.data;
       const { data: signed } = await client.storage.from(cfg.exportsBucket).createSignedUrl(storagePath, 3600);
       await client.from("project_activities").insert({
         book_id: idParsed.data,
         user_id: req.user.id,
-        action: export_type === "cover_pdf" ? "Cover PDF exported" : "Interior PDF exported",
-        summary: `Generated ${fileName} (${result.pageCount} page${result.pageCount === 1 ? "" : "s"}, ${Math.round(result.fileSizeBytes / 1024)} KB)`,
-        metadata: { export_id: inserted.id, version_number: nextVersion, sha256: result.sha256 }
+        action: `${isFinal ? "Final" : "Proof"} ${export_type === "cover_pdf" ? "Cover" : "Interior"} PDF exported`,
+        summary: `Generated ${fileName} (${result.pageCount} page${result.pageCount === 1 ? "" : "s"}, ${Math.round(result.fileSizeBytes / 1024)} KB, preflight: ${preflight.status})`,
+        metadata: {
+          export_id: inserted.id,
+          version_number: nextVersion,
+          sha256: result.sha256,
+          mode: isFinal ? "final" : "proof",
+          preflight_status: preflight.status,
+          source_fingerprint: state.sourceFingerprint
+        }
       });
       res.status(201).json({
-        exportRecord: { ...inserted, signed_url: signed?.signedUrl ?? null },
+        exportRecord: { ...inserted, signed_url: signed?.signedUrl ?? null, is_outdated: false },
         signedUrl: signed?.signedUrl ?? null,
-        warnings: result.warnings
+        warnings: result.warnings,
+        preflight
       });
     } catch (err) {
       if (err instanceof PdfUnsupportedTextError) {
+        await recordFailure("text_rendering", err.message);
         res.status(422).json({
           error: "unsupported_glyphs",
           message: err.message,
@@ -9775,10 +11002,9 @@ function createApiApp(deps = {}) {
         });
         return;
       }
-      res.status(500).json({
-        error: "pdf_generation_failed",
-        message: err instanceof Error ? err.message : "PDF generation failed."
-      });
+      const msg = err instanceof Error ? err.message : "PDF generation failed.";
+      await recordFailure("generation", msg);
+      res.status(500).json({ error: "pdf_generation_failed", message: msg });
     }
   });
   app.delete("/api/books/:id/exports/:exportId", writeLimiter, auth, async (req, res) => {
@@ -9822,7 +11048,19 @@ function createApiApp(deps = {}) {
       res.status(400).json({ error: "validation_failed", issues: parsed.error.flatten().fieldErrors });
       return;
     }
-    const { export_type, include_proof_guides, page_count_override, book, pages, elementsByPage, cover, images } = parsed.data;
+    const {
+      export_type,
+      include_proof_guides,
+      page_count_override,
+      reading_direction,
+      creation_date,
+      book,
+      pages,
+      elementsByPage,
+      cover,
+      images
+    } = parsed.data;
+    const deterministicCreationDate = creation_date ? new Date(creation_date) : /* @__PURE__ */ new Date("2026-01-01T00:00:00.000Z");
     const imagesById = /* @__PURE__ */ new Map();
     for (const img of images) {
       try {
@@ -9846,7 +11084,9 @@ function createApiApp(deps = {}) {
           pages,
           elementsByPage,
           imagesById,
-          includeProofGuides: include_proof_guides
+          includeProofGuides: include_proof_guides,
+          readingDirection: reading_direction,
+          creationDate: deterministicCreationDate
         });
       } else {
         const geom = computeCoverWrapGeometry(
@@ -9883,9 +11123,32 @@ function createApiApp(deps = {}) {
           includeBarcodeZone: cover?.include_barcode_zone ?? true,
           pageCountOverride: page_count_override ?? null,
           imagesById,
-          includeProofGuides: include_proof_guides
+          includeProofGuides: include_proof_guides,
+          readingDirection: reading_direction,
+          creationDate: deterministicCreationDate
         });
       }
+      const localConfig = {
+        ...buildDefaultProductionConfigFromBook(book),
+        reading_direction,
+        page_count_override: page_count_override ?? null
+      };
+      const preflight = await preflightGeneratedPdf({
+        pdfBytes: result.pdfBytes,
+        exportType: export_type,
+        config: localConfig,
+        expectedPageCount: result.pageCount,
+        expectedWidthPt: result.expectedWidthPt ?? Math.round(result.widthIn * 72 * 100) / 100,
+        expectedHeightPt: result.expectedHeightPt ?? Math.round(result.heightIn * 72 * 100) / 100,
+        expectedBleedPt: result.expectedBleedPt,
+        embeddedFonts: result.embeddedFonts,
+        skippedImageCount: result.skippedImageCount,
+        generationWarnings: result.warnings,
+        blankPageNumbers: result.blankPageNumbers,
+        hasRtlText: result.hasRtlText,
+        includeProofGuides: include_proof_guides,
+        isFinalExport: false
+      });
       const fileName = slugifyExportFileName(book.title, export_type, 1);
       res.setHeader("Content-Type", "application/pdf");
       res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
@@ -9900,8 +11163,26 @@ function createApiApp(deps = {}) {
         encodeURIComponent(JSON.stringify(result.warnings.slice(0, 20)))
       );
       res.setHeader(
+        "X-MyBoo-Export-Preflight",
+        encodeURIComponent(
+          JSON.stringify({
+            status: preflight.status,
+            errorCount: preflight.errorCount,
+            warningCount: preflight.warningCount,
+            infoCount: preflight.infoCount,
+            humanReviewCount: preflight.humanReviewCount,
+            pdfOpensCleanly: preflight.pdfOpensCleanly,
+            pageSizeConsistent: preflight.pageSizeConsistent,
+            hasEmbeddedFonts: preflight.hasEmbeddedFonts,
+            errors: preflight.errors.slice(0, 10),
+            warnings: preflight.warnings.slice(0, 10),
+            humanReview: preflight.humanReview.slice(0, 6)
+          })
+        )
+      );
+      res.setHeader(
         "Access-Control-Expose-Headers",
-        "X-MyBoo-Export-Sha256, X-MyBoo-Export-Page-Count, X-MyBoo-Export-Width-In, X-MyBoo-Export-Height-In, X-MyBoo-Export-Ruleset, X-MyBoo-Export-Filename, X-MyBoo-Export-Warnings"
+        "X-MyBoo-Export-Sha256, X-MyBoo-Export-Page-Count, X-MyBoo-Export-Width-In, X-MyBoo-Export-Height-In, X-MyBoo-Export-Ruleset, X-MyBoo-Export-Filename, X-MyBoo-Export-Warnings, X-MyBoo-Export-Preflight"
       );
       res.status(200).send(Buffer.from(result.pdfBytes));
     } catch (err) {
@@ -9919,7 +11200,7 @@ function createApiApp(deps = {}) {
       });
     }
   });
-  const fingerprintParamSchema = z7.string().trim().min(3).max(240);
+  const fingerprintParamSchema = z8.string().trim().min(3).max(240);
   function parseProfileRow(row) {
     if (!row) return { ...BUILT_IN_QC_PROFILES.kdp_print_strict };
     const candidate = {

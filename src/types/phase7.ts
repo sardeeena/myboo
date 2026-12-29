@@ -4,6 +4,16 @@ import type {
   CoverValidationReport,
   CoverWrapGeometryPt,
 } from '../../shared/coverSchemas.ts';
+import type { KdpComputedGeometry } from '../../shared/kdpSpecs.ts';
+import type {
+  ExportMode,
+  PdfPreflightReport,
+  ProductionApprovalForGate,
+  ProductionConfig,
+  ProductionGateEvaluation,
+  ProductionSourceRefs,
+  QcReportForGate,
+} from '../../shared/pdfProductionSchemas.ts';
 import type { PdfGenerationWarning } from '../../server/pdfEngine.ts';
 import type { IllustrationRecord } from './phase5.ts';
 
@@ -63,6 +73,17 @@ export interface ExportRecord {
   file_size_bytes: number | null;
   checksum_sha256?: string | null;
   ruleset_version?: string | null;
+  created_from_revision?: number | null;
+  production_config?: ProductionConfig | null;
+  source_fingerprint?: string | null;
+  source_refs?: ProductionSourceRefs | null;
+  qc_report_id?: string | null;
+  approval_id?: string | null;
+  preflight_report?: Partial<PdfPreflightReport> | null;
+  is_final?: boolean;
+  is_outdated?: boolean;
+  failed_stage?: string | null;
+  completed_at?: string | null;
   validation_report?: {
     warnings?: PdfGenerationWarning[];
     width_in?: number;
@@ -70,6 +91,8 @@ export interface ExportRecord {
     embedded_image_count?: number;
     skipped_image_count?: number;
     include_proof_guides?: boolean;
+    reading_direction?: 'ltr' | 'rtl';
+    mode?: ExportMode;
     [key: string]: unknown;
   } | null;
   metadata?: Record<string, unknown>;
@@ -77,6 +100,51 @@ export interface ExportRecord {
   error_message?: string | null;
   signed_url?: string | null;
   created_at: string;
+}
+
+export interface ProductionOverviewResponse {
+  book: {
+    id: string;
+    title: string;
+    subtitle: string;
+    author_name: string;
+    language: string;
+    target_page_count: number;
+    trim_size: string;
+    book_format: string;
+    bleed_config: string;
+    updated_at: string | null;
+  };
+  config: ProductionConfig;
+  configPersisted: boolean;
+  configUpdatedAt: string | null;
+  kdpEvaluation: KdpComputedGeometry;
+  coverGeometry: CoverWrapGeometryPt;
+  ruleset: {
+    version: string;
+    verifiedDate: string;
+    sourceUrls: readonly string[];
+  };
+  sourceFingerprint: string;
+  sourceRefs: ProductionSourceRefs;
+  latestSourceChangeAt: string | null;
+  latestQcReport: QcReportForGate | null;
+  latestApproval: ProductionApprovalForGate | null;
+  gate: ProductionGateEvaluation;
+  interiorSummary: {
+    pageCount: number;
+    elementCount: number;
+    illustrationCount: number;
+    latestExport: ExportRecord | null;
+  };
+  coverSummary: {
+    hasSavedCover: boolean;
+    revisionNumber: number | null;
+    updatedAt: string | null;
+    latestExport: ExportRecord | null;
+  };
+  exports: ExportRecord[];
+  disclaimer: string;
 }
 
 export class CoverRevisionConflictError extends Error {

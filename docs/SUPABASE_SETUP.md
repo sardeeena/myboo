@@ -44,14 +44,19 @@ MyBoo Book Studio uses **Supabase** exclusively for PostgreSQL persistence, user
    - Three `SECURITY INVOKER` (`SET search_path = ''`) RPCs: `save_book_cover` (raises SQLSTATE `40001` on conflict), `create_cover_version`, and `restore_cover_version` (creates `auto_recovery` snapshot before restoring + activity log).
 9. Paste and execute **`supabase/migrations/0008_phase7_qc_and_cover_concurrency.sql`**. This adds:
    - Concurrency-safe replacement for `public.create_cover_version(...)` using `FOR UPDATE` row-level locking on `public.book_covers` plus bounded retry on `unique_violation`.
-   - Non-destructive extensions to immutable `public.validation_reports` (`run_number`, `profile_id`, `profile_config`, `readiness_status`, `blocking_reasons`, `info_count`, `summary`, `ruleset_version`, `source_snapshot_meta`) while keeping SELECT/INSERT-only RLS.
+   - Non-destructive extensions to immutable `public.validation_reports` (adding `run_number` as nullable, deterministically backfilling via `ROW_NUMBER() OVER (PARTITION BY book_id ORDER BY created_at, id)`, then setting `DEFAULT 1`, `NOT NULL`, check constraint, and unique index) while keeping SELECT/INSERT-only RLS.
    - Owner-scoped RLS tables: `public.qc_profiles`, `public.qc_finding_states`, and `public.qc_suggestions`.
    - Atomic `SECURITY INVOKER` (`SET search_path = ''`) RPC `public.record_validation_report(uuid, jsonb)` locking `public.books` `FOR UPDATE` to assign sequential `run_number` values.
-10. Verify that all **29 tables** exist in **Table Editor** with **RLS enabled**:
-   `profiles`, `projects`, `books`, `templates`, `book_pages`, `page_elements`, `page_versions`, `book_covers`, `cover_versions`, `characters`, `illustrations`, `illustration_collections`, `illustration_styles`, `character_visual_references`, `ai_generations`, `validation_reports`, `qc_profiles`, `qc_finding_states`, `qc_suggestions`, `project_versions`, `project_activities`, `exports`, `research_collections`, `research_records`, `book_plans`, `book_plan_approvals`, `book_continuity`, `writer_drafts`, `publishing_metadata`.
-11. Verify in **Storage** that two **private** buckets exist with `SELECT`, `INSERT`, `UPDATE`, and `DELETE` owner policies using `public.owns_book_storage_path(name)`:
-   - `book-assets` (images up to 15 MB)
-   - `book-exports` (PDF/ZIP files up to 100 MB)
+10. Paste and execute **`supabase/migrations/0009_phase8_pdf_production.sql`**. This adds:
+    - Owner-scoped `public.production_configs` (per-book persisted print production settings with composite `(book_id, user_id)` FK).
+    - Immutable `public.production_approvals` (SELECT/INSERT own only, NO UPDATE/DELETE policies) linked to `validation_reports` and canonical `source_fingerprint`.
+    - Non-destructive extensions to `public.exports` (`production_config`, `source_fingerprint`, `qc_report_id`, `approval_id`, `source_refs`, `preflight_report`, `is_final`, `paired_export_id`, `failed_stage`, `completed_at`).
+    - Atomic `SECURITY INVOKER` (`SET search_path = ''`) RPC `public.start_production_export(...)` locking `public.books` `FOR UPDATE` to serialize sequential export version numbering.
+11. Verify that all **31 tables** exist in **Table Editor** with **RLS enabled**:
+    `profiles`, `projects`, `books`, `templates`, `book_pages`, `page_elements`, `page_versions`, `book_covers`, `cover_versions`, `characters`, `illustrations`, `illustration_collections`, `illustration_styles`, `character_visual_references`, `ai_generations`, `validation_reports`, `qc_profiles`, `qc_finding_states`, `qc_suggestions`, `production_configs`, `production_approvals`, `project_versions`, `project_activities`, `exports`, `research_collections`, `research_records`, `book_plans`, `book_plan_approvals`, `book_continuity`, `writer_drafts`, `publishing_metadata`.
+12. Verify in **Storage** that two **private** buckets exist with `SELECT`, `INSERT`, `UPDATE`, and `DELETE` owner policies using `public.owns_book_storage_path(name)`:
+    - `book-assets` (images up to 15 MB)
+    - `book-exports` (PDF/ZIP files up to 100 MB)
 
 ## 3. Configure Authentication
 

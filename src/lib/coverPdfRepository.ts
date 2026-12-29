@@ -6,6 +6,14 @@ import {
   type CoverElement,
 } from '../../shared/coverSchemas.ts';
 import type { KdpSpecInput } from '../../shared/kdpSpecs.ts';
+import type {
+  ExportMode,
+  PdfPreflightReport,
+  ProductionApprovalForGate,
+  ProductionConfig,
+  ProductionGateEvaluation,
+  ReadingDirection,
+} from '../../shared/pdfProductionSchemas.ts';
 import type { PdfGenerationWarning } from '../../server/pdfEngine.ts';
 import { apiRequest } from './apiClient.ts';
 import { loadIllustrationOverview } from './illustrationRepository.ts';
@@ -18,6 +26,7 @@ import {
   type CoverVersionRecord,
   type ExportRecord,
   type ExportType,
+  type ProductionOverviewResponse,
 } from '../types/phase7.ts';
 import type { BookRecord } from '../types/studio.ts';
 
@@ -379,18 +388,83 @@ export async function listBookExports(
   );
 }
 
+export async function loadProductionOverview(
+  bookId: string,
+  accessToken: string,
+): Promise<ProductionOverviewResponse> {
+  return apiRequest<ProductionOverviewResponse>(`/api/books/${bookId}/production/overview`, {
+    accessToken,
+  });
+}
+
+export async function saveProductionConfig(
+  bookId: string,
+  config: ProductionConfig,
+  accessToken: string,
+): Promise<{
+  config: ProductionConfig;
+  sourceFingerprint: string | null;
+  gate: ProductionGateEvaluation | null;
+}> {
+  return apiRequest(`/api/books/${bookId}/production/config`, {
+    method: 'PUT',
+    accessToken,
+    body: config,
+  });
+}
+
+export async function approveBookProduction(
+  bookId: string,
+  payload: {
+    acknowledged_kdp_previewer: true;
+    acknowledged_human_review: true;
+    approval_note?: string;
+    qc_report_id?: string | null;
+  },
+  accessToken: string,
+): Promise<{
+  approval: ProductionApprovalForGate;
+  gate: ProductionGateEvaluation | null;
+  sourceFingerprint: string;
+}> {
+  return apiRequest(`/api/books/${bookId}/production/approve`, {
+    method: 'POST',
+    accessToken,
+    body: payload,
+  });
+}
+
+export async function getAuthorizedExportDownloadUrl(
+  bookId: string,
+  exportId: string,
+  accessToken: string,
+): Promise<{
+  exportId: string;
+  fileName: string;
+  signedUrl: string;
+  expiresInSeconds: number;
+  checksumSha256: string | null;
+}> {
+  return apiRequest(`/api/books/${bookId}/exports/${exportId}/download`, {
+    accessToken,
+  });
+}
+
 export async function generateCloudPdfExport(
   bookId: string,
   payload: {
     export_type: 'interior_pdf' | 'cover_pdf';
+    mode?: ExportMode;
     include_proof_guides: boolean;
     page_count_override?: number | null;
+    reading_direction?: ReadingDirection;
   },
   accessToken: string,
 ): Promise<{
   exportRecord: ExportRecord;
   signedUrl: string | null;
   warnings: PdfGenerationWarning[];
+  preflight?: PdfPreflightReport;
 }> {
   return apiRequest(`/api/books/${bookId}/exports`, {
     method: 'POST',
@@ -423,10 +497,12 @@ export async function generateAndDownloadLocalPdf(
     export_type: 'interior_pdf' | 'cover_pdf';
     include_proof_guides: boolean;
     page_count_override?: number | null;
+    reading_direction?: ReadingDirection;
   },
 ): Promise<{
   exportRecord: ExportRecord;
   warnings: PdfGenerationWarning[];
+  preflight: Partial<PdfPreflightReport> | null;
 }> {
   const [designerOverview, coverOverview] = await Promise.all([
     loadDesignerOverview(null, book).catch(() => ({ pages: [], elementsByPage: {} })),
@@ -477,6 +553,7 @@ export async function generateAndDownloadLocalPdf(
     include_proof_guides: options.include_proof_guides,
     page_count_override:
       options.page_count_override ?? coverOverview.cover?.page_count_override ?? null,
+    reading_direction: options.reading_direction ?? 'ltr',
     book: {
       title: book.title,
       subtitle: book.subtitle ?? '',
@@ -542,6 +619,16 @@ export async function generateAndDownloadLocalPdf(
     }
   }
 
+  let preflight: Partial<PdfPreflightReport> | null = null;
+  const rawPreflight = res.headers.get('X-MyBoo-Export-Preflight');
+  if (rawPreflight) {
+    try {
+      preflight = JSON.parse(decodeURIComponent(rawPreflight)) as Partial<PdfPreflightReport>;
+    } catch {
+      preflight = null;
+    }
+  }
+
   triggerBlobDownload(blob, fileName);
 
   const map = readMap<ExportRecord[]>(LOCAL_EXPORTS_KEY);
@@ -563,11 +650,15 @@ export async function generateAndDownloadLocalPdf(
     file_size_bytes: blob.size,
     checksum_sha256: sha256,
     ruleset_version: rulesetVersion,
+    preflight_report: preflight,
+    is_final: false,
     validation_report: {
       warnings,
       width_in: widthIn,
       height_in: heightIn,
       include_proof_guides: options.include_proof_guides,
+      reading_direction: options.reading_direction ?? 'ltr',
+      mode: 'proof',
     },
     status: 'completed',
     signed_url: null,
@@ -577,5 +668,5 @@ export async function generateAndDownloadLocalPdf(
   map[book.id] = [exportRecord, ...existing].slice(0, 50);
   writeMap(LOCAL_EXPORTS_KEY, map);
 
-  return { exportRecord, warnings };
+  return { exportRecord, warnings, preflight };
 }

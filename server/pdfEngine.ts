@@ -15,11 +15,14 @@ import {
 } from '../shared/kdpSpecs.ts';
 import {
   PT_PER_INCH,
-  getPageGeometryPt,
   ptToIn,
   validatePageLayout,
   type DesignerElement,
 } from '../shared/pageDesignerSchemas.ts';
+import {
+  getMirroredPageGeometryPt,
+  type ReadingDirection,
+} from '../shared/pdfProductionSchemas.ts';
 import {
   computeCoverWrapGeometry,
   validateCoverDesign,
@@ -73,6 +76,11 @@ export interface PdfExportResult {
   hasRtlText: boolean;
   rulesetVersion: string;
   warnings: PdfGenerationWarning[];
+  expectedWidthPt?: number;
+  expectedHeightPt?: number;
+  expectedBleedPt?: number;
+  blankPageNumbers?: number[];
+  readingDirection?: ReadingDirection;
 }
 
 export interface BookForPdf {
@@ -280,7 +288,7 @@ function drawFittedImage(
       drawW = boxH * imgRatio;
     }
   } else {
-    // cover — scale down/fit inside box without overflowing page (safe vector fallback)
+    // cover — preserve aspect ratio safely inside box without distorting or overflowing page
     if (imgRatio > boxRatio) {
       drawW = boxW;
       drawH = boxW / imgRatio;
@@ -324,8 +332,18 @@ export async function generateInteriorPdf(input: {
   elementsByPage: Record<string, DesignerElement[]>;
   imagesById?: Map<string, PdfImageAssetInput>;
   includeProofGuides?: boolean;
+  readingDirection?: ReadingDirection;
+  creationDate?: Date;
 }): Promise<PdfExportResult> {
-  const { book, pages, elementsByPage, imagesById, includeProofGuides = false } = input;
+  const {
+    book,
+    pages,
+    elementsByPage,
+    imagesById,
+    includeProofGuides = false,
+    readingDirection = 'ltr',
+    creationDate,
+  } = input;
   const spec = extractBookSpec(book);
   const kdp = evaluateKdpSpecs(spec);
   const warnings: PdfGenerationWarning[] = [];
@@ -349,19 +367,22 @@ export async function generateInteriorPdf(input: {
   }
 
   const doc = await PDFDocument.create();
+  const pdfTimestamp = creationDate ?? new Date('2026-01-01T00:00:00.000Z');
   doc.setTitle(normalizeLineBreaks(book.title || 'MyBoo Book Interior'));
   doc.setAuthor(normalizeLineBreaks(book.author_name || ''));
   doc.setSubject(normalizeLineBreaks(book.subtitle || 'Children’s Book Interior PDF'));
   doc.setKeywords((book.keywords ?? []).map((kw) => normalizeLineBreaks(String(kw))));
   doc.setCreator('MyBoo Book Studio (Phase 8 PDF Engine)');
   doc.setProducer(`MyBoo Book Studio / pdf-lib + fontkit / ${KDP_RULESET_METADATA.version}`);
-  doc.setCreationDate(new Date());
+  doc.setCreationDate(pdfTimestamp);
+  doc.setModificationDate(pdfTimestamp);
 
   const unicodeFonts = createUnicodeFontBundle(doc);
   let hasRtlText = false;
   const imageCache = new Map<string, PDFImage>();
   let embeddedImageCount = 0;
   let skippedImageCount = 0;
+  const blankPageNumbers: number[] = [];
 
   const sortedPages = [...pages].sort((a, b) => a.page_number - b.page_number);
   const renderList: PageForPdf[] =
@@ -369,10 +390,10 @@ export async function generateInteriorPdf(input: {
       ? sortedPages
       : [{ id: '__blank__', page_number: 1, title: 'Blank Page', background_spec: { backgroundColor: '#ffffff' } }];
 
-  const firstGeom = getPageGeometryPt(spec, 1, renderList[0].bleed_enabled);
+  const firstGeom = getMirroredPageGeometryPt(spec, 1, renderList[0].bleed_enabled, readingDirection);
 
   for (const pg of renderList) {
-    const geom = getPageGeometryPt(spec, pg.page_number, pg.bleed_enabled);
+    const geom = getMirroredPageGeometryPt(spec, pg.page_number, pg.bleed_enabled, readingDirection);
     const pdfPage = doc.addPage([geom.pdfWidthPt, geom.pdfHeightPt]);
 
     // Standard PDF print boxes
@@ -396,6 +417,11 @@ export async function generateInteriorPdf(input: {
     const els = [...(elementsByPage[pg.id] ?? [])]
       .filter((el) => el.visible !== false)
       .sort((a, b) => a.z_index - b.z_index);
+
+    const hasForegroundContent = els.some((el) => el.element_type !== 'background');
+    if (!hasForegroundContent) {
+      blankPageNumbers.push(pg.page_number);
+    }
 
     // Record layout QC warnings per page
     const layoutReport = validatePageLayout({
@@ -470,6 +496,19 @@ export async function generateInteriorPdf(input: {
             heightPt: el.height,
           });
           if (img) {
+            if ((s.objectFit ?? 'contain') === 'cover') {
+              const imgRatio = img.width / Math.max(1, img.height);
+              const boxRatio = el.width / Math.max(1, el.height);
+              if (Math.abs(imgRatio - boxRatio) / Math.max(imgRatio, boxRatio) > 0.25) {
+                warnings.push({
+                  code: 'image_cover_fit_letterboxed',
+                  severity: 'info',
+                  pageNumber: pg.page_number,
+                  elementId: el.id,
+                  message: `p.${pg.page_number}: "${el.name || 'Image'}" uses cover fit; PDF safely preserves full aspect ratio inside the frame without cropping or stretching.`,
+                });
+              }
+            }
             drawFittedImage(pdfPage, img, x, yBottom, el.width, el.height, s.objectFit ?? 'contain', opacity);
             embeddedImageCount += 1;
           } else {
@@ -787,7 +826,7 @@ export async function generateInteriorPdf(input: {
         );
         const textCol = parseHexColor(s.color ?? '#1F1D1A', '#1F1D1A')!.color;
         const alignPref =
-          s.textAlign ?? (hasRtlCharacters(text) ? 'auto' : 'left');
+          s.textAlign ?? (readingDirection === 'rtl' || hasRtlCharacters(text) ? 'auto' : 'left');
         const res = await drawUnicodeWrappedText(pdfPage, text, unicodeFonts, {
           x,
           yTop,
@@ -857,6 +896,11 @@ export async function generateInteriorPdf(input: {
     hasRtlText,
     rulesetVersion: KDP_RULESET_METADATA.version,
     warnings,
+    expectedWidthPt: firstGeom.pdfWidthPt,
+    expectedHeightPt: firstGeom.pdfHeightPt,
+    expectedBleedPt: firstGeom.bleedPt,
+    blankPageNumbers,
+    readingDirection,
   };
 }
 
@@ -872,7 +916,10 @@ export async function generateCoverPdf(input: {
   pageCountOverride?: number | null;
   imagesById?: Map<string, PdfImageAssetInput>;
   includeProofGuides?: boolean;
+  readingDirection?: ReadingDirection;
+  creationDate?: Date;
 }): Promise<PdfExportResult & { geometry: CoverWrapGeometryPt }> {
+  const readingDirection = input.readingDirection ?? 'ltr';
   const spec = extractBookSpec(input.book);
   const geometry = computeCoverWrapGeometry(spec, input.pageCountOverride);
   const coverReport = validateCoverDesign({
@@ -891,12 +938,23 @@ export async function generateCoverPdf(input: {
       message: i.message,
     }));
 
+  if (readingDirection === 'rtl') {
+    warnings.push({
+      code: 'cover_rtl_reading_direction',
+      severity: 'info',
+      message:
+        'Book uses RTL reading direction. Full cover spread dimensions match KDP geometry; verify front/back panel placement against the official RTL cover template.',
+    });
+  }
+
   const doc = await PDFDocument.create();
+  const pdfTimestamp = input.creationDate ?? new Date('2026-01-01T00:00:00.000Z');
   doc.setTitle(normalizeLineBreaks(`${input.book.title || 'Book'} — Wraparound Cover`));
   doc.setAuthor(normalizeLineBreaks(input.book.author_name || ''));
   doc.setCreator('MyBoo Book Studio (Phase 8 Cover PDF Engine)');
   doc.setProducer(`MyBoo Book Studio / pdf-lib + fontkit / ${KDP_RULESET_METADATA.version}`);
-  doc.setCreationDate(new Date());
+  doc.setCreationDate(pdfTimestamp);
+  doc.setModificationDate(pdfTimestamp);
 
   const unicodeFonts = createUnicodeFontBundle(doc);
   let hasRtlText = false;
@@ -1005,7 +1063,7 @@ export async function generateCoverPdf(input: {
         s.fontStyle,
       );
       const alignPref =
-        s.textAlign ?? (hasRtlCharacters(txt) ? 'auto' : 'left');
+        s.textAlign ?? (readingDirection === 'rtl' || hasRtlCharacters(txt) ? 'auto' : 'left');
       const res = await drawUnicodeWrappedText(page, txt, unicodeFonts, {
         x,
         yTop,
@@ -1097,6 +1155,11 @@ export async function generateCoverPdf(input: {
     hasRtlText,
     rulesetVersion: KDP_RULESET_METADATA.version,
     warnings,
+    expectedWidthPt: geometry.fullWidthPt,
+    expectedHeightPt: geometry.fullHeightPt,
+    expectedBleedPt: geometry.edgeAllowancePt,
+    blankPageNumbers: [],
+    readingDirection,
     geometry,
   };
 }

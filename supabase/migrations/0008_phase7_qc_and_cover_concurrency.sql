@@ -116,8 +116,12 @@ grant execute on function public.create_cover_version(uuid, text, text, text) to
 -- 2. EXTEND IMMUTABLE VALIDATION REPORTS (Keep SELECT/INSERT-only RLS intact)
 -- =============================================================================
 
+-- Step 1: Add run_number as nullable integer with NO default so existing historical
+-- reports for the same book do not collide on value 1 before backfilling.
 alter table public.validation_reports
-  add column if not exists run_number integer not null default 1 check (run_number >= 1),
+  add column if not exists run_number integer;
+
+alter table public.validation_reports
   add column if not exists profile_id text not null default 'kdp_print_strict',
   add column if not exists profile_config jsonb not null default '{}'::jsonb,
   add column if not exists readiness_status text not null default 'ready_with_warnings'
@@ -128,6 +132,53 @@ alter table public.validation_reports
   add column if not exists ruleset_version text not null default 'kdp-print-rules-2026-12-28',
   add column if not exists source_snapshot_meta jsonb not null default '{}'::jsonb;
 
+-- Step 2: Deterministically backfill run_number independently per book ordered by
+-- (created_at, id) as a stable tie-breaker, preserving all historical report rows.
+-- Offset by each book's existing max(run_number) so re-running is safe/idempotent.
+with existing_max as (
+  select book_id, coalesce(max(run_number), 0) as max_run
+  from public.validation_reports
+  group by book_id
+),
+numbered as (
+  select
+    vr.id,
+    coalesce(em.max_run, 0) + row_number() over (
+      partition by vr.book_id
+      order by vr.created_at, vr.id
+    ) as assigned_run_number
+  from public.validation_reports vr
+  left join existing_max em on em.book_id = vr.book_id
+  where vr.run_number is null
+)
+update public.validation_reports vr
+set run_number = n.assigned_run_number
+from numbered n
+where vr.id = n.id;
+
+-- Step 3: Apply default and NOT NULL only after backfilling is complete.
+alter table public.validation_reports
+  alter column run_number set default 1;
+
+alter table public.validation_reports
+  alter column run_number set not null;
+
+-- Ensure positive run_number constraint exists idempotently.
+do $$
+begin
+  if not exists (
+    select 1
+    from pg_constraint
+    where conname = 'validation_reports_run_number_check'
+      and conrelid = 'public.validation_reports'::regclass
+  ) then
+    alter table public.validation_reports
+      add constraint validation_reports_run_number_check check (run_number >= 1);
+  end if;
+end;
+$$;
+
+-- Step 4: Create lookup and unique indexes only after backfill and constraints complete.
 create index if not exists idx_validation_reports_book_run
   on public.validation_reports (book_id, run_number desc);
 
