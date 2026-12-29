@@ -47,6 +47,7 @@ import {
 } from './validation.ts';
 import {
   createConfiguredImageProvider,
+  createConfiguredPublishingAdvisor,
   createConfiguredQcAdvisor,
   createConfiguredTextProvider,
   getImageProviderDescriptor,
@@ -54,6 +55,7 @@ import {
   ImageProviderError,
   WriterProviderError,
   type ImageProviderAdapter,
+  type PublishingAdvisorAdapter,
   type QcAdvisorAdapter,
   type TextProviderAdapter,
 } from './providers.ts';
@@ -138,6 +140,26 @@ import {
   readingDirectionEnum,
 } from '../shared/pdfProductionSchemas.ts';
 import { KDP_RULESET_METADATA, evaluateKdpSpecs } from '../shared/kdpSpecs.ts';
+import {
+  AMAZON_MARKETPLACES,
+  AiPublishingAssistSchema,
+  AiSuggestionReviewSchema,
+  ChecklistUpdateSchema,
+  KDP_LISTING_RULESET,
+  MarketplaceUpsertSchema,
+  PUBLISHING_PROFILES,
+  PublishingMetadataUpdateSchema,
+  PublishingStatusTransitionSchema,
+  analyzeDescriptionQuality,
+  analyzeKeywords,
+  evaluatePublishingReadiness,
+  normalizeChecklist,
+  validateIsbn,
+  type CategoryDetail,
+  type IsbnSource,
+  type KeywordItem,
+  type PublishingProfileId,
+} from '../shared/publishingSchemas.ts';
 
 export { evaluatePlanApprovalGate, hasSignificantPlanChanges };
 
@@ -169,6 +191,7 @@ export interface ApiAppDeps {
   textProviderFactory?: () => TextProviderAdapter;
   imageProviderFactory?: () => ImageProviderAdapter;
   qcAdvisorFactory?: () => QcAdvisorAdapter;
+  publishingAdvisorFactory?: () => PublishingAdvisorAdapter;
   aiRateLimitMax?: number;
   imageRateLimitMax?: number;
   supabaseConfigured?: boolean;
@@ -187,6 +210,7 @@ export function createApiApp(deps: ApiAppDeps = {}): express.Express {
   const getTextProvider = deps.textProviderFactory ?? createConfiguredTextProvider;
   const getImageProvider = deps.imageProviderFactory ?? createConfiguredImageProvider;
   const getQcAdvisor = deps.qcAdvisorFactory ?? createConfiguredQcAdvisor;
+  const getPublishingAdvisor = deps.publishingAdvisorFactory ?? createConfiguredPublishingAdvisor;
 
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
@@ -5164,12 +5188,45 @@ export function createApiApp(deps: ApiAppDeps = {}): express.Express {
       reading_direction,
     } = parsed.data;
     const isFinal = mode === 'final';
-    const effectiveReadingDirection = reading_direction ?? state.config.reading_direction;
-    const effectiveConfig = {
-      ...state.config,
-      reading_direction: effectiveReadingDirection,
-      ...(page_count_override !== undefined ? { page_count_override } : {}),
-    };
+
+    const hasReadingDirOverride =
+      reading_direction !== undefined && reading_direction !== state.config.reading_direction;
+    const hasPageOverride =
+      page_count_override !== undefined &&
+      (page_count_override ?? null) !== (state.config.page_count_override ?? null);
+
+    // Final exports MUST use precisely the saved & approved production configuration.
+    if (isFinal && (hasReadingDirOverride || hasPageOverride)) {
+      const fields: string[] = [];
+      if (hasReadingDirOverride) fields.push('reading_direction');
+      if (hasPageOverride) fields.push('page_count_override');
+      res.status(422).json({
+        error: 'unapproved_export_override',
+        message: `Final exports cannot override ${fields.join(' or ')}. Save the updated production configuration, re-run Quality Control if needed, and re-approve before exporting a final PDF.`,
+        overriddenFields: fields,
+      });
+      return;
+    }
+
+    // For proof exports with temporary overrides, recompute the full effective state
+    // so stored production_config, source_fingerprint, source_refs, and PDF bytes all agree.
+    let exportState = state;
+    if (!isFinal && (hasReadingDirOverride || hasPageOverride)) {
+      const proofConfig = {
+        ...state.config,
+        ...(reading_direction !== undefined ? { reading_direction } : {}),
+        ...(page_count_override !== undefined ? { page_count_override: page_count_override ?? null } : {}),
+      };
+      const recomputed = await loadBookProductionState(client, idParsed.data, req.user!.id, proofConfig);
+      if (!recomputed) {
+        res.status(404).json({ error: 'not_found', message: 'Book not found.' });
+        return;
+      }
+      exportState = recomputed;
+    }
+
+    const effectiveConfig = exportState.config;
+    const effectiveReadingDirection = effectiveConfig.reading_direction;
 
     // Server-enforced Phase 8 Production Approval Gate for Final Exports
     if (isFinal) {
@@ -5180,29 +5237,31 @@ export function createApiApp(deps: ApiAppDeps = {}): express.Express {
         });
         return;
       }
-      if (!state.gate.canExportFinal) {
+      if (!exportState.gate.canExportFinal) {
         const errorCode =
-          state.gate.state === 'config_invalid'
+          exportState.gate.state === 'config_invalid'
             ? 'unsupported_production_config'
-            : state.gate.state === 'qc_missing'
+            : exportState.gate.state === 'qc_missing'
               ? 'qc_report_required'
-              : state.gate.state === 'qc_blocked'
+              : exportState.gate.state === 'qc_blocked'
                 ? 'qc_blocking_errors'
-                : state.gate.state === 'qc_stale'
+                : exportState.gate.state === 'qc_stale'
                   ? 'qc_report_stale'
-                  : state.gate.state === 'approval_stale'
+                  : exportState.gate.state === 'approval_stale'
                     ? 'approval_stale'
                     : 'production_approval_required';
         res.status(409).json({
           error: errorCode,
-          message: state.gate.blockingReasons[0] ?? 'Final export is blocked until Quality Control passes and human approval is recorded.',
-          gate: state.gate,
+          message:
+            exportState.gate.blockingReasons[0] ??
+            'Final export is blocked until Quality Control passes and human approval is recorded.',
+          gate: exportState.gate,
         });
         return;
       }
     }
 
-    const book = state.book;
+    const book = exportState.book;
     const bookSpecForPdf: BookForPdf = {
       ...bookToPdfInput(book),
       book_format: effectiveConfig.book_format,
@@ -5218,47 +5277,61 @@ export function createApiApp(deps: ApiAppDeps = {}): express.Express {
     };
 
     const createdFromRevision =
-      export_type === 'cover_pdf' && typeof state.cover?.revision_number === 'number'
-        ? state.cover.revision_number
+      export_type === 'cover_pdf' && typeof exportState.cover?.revision_number === 'number'
+        ? exportState.cover.revision_number
         : null;
 
-    // Atomically reserve sequential version number via Phase 8 RPC (with safe fallback if RPC missing)
-    let reservedRow: Record<string, unknown> | null = null;
-    let nextVersion = 1;
-    let storagePath = '';
+    // Atomically reserve sequential version number via Phase 8 RPC — FAIL CLOSED on any error.
+    // Never fall back to a non-atomic MAX(version_number)+1 calculation.
     const rpcStart = await client.rpc('start_production_export', {
       p_book_id: idParsed.data,
       p_export_type: export_type,
       p_trim_size: effectiveConfig.trim_size,
       p_production_config: effectiveConfig,
-      p_source_fingerprint: state.sourceFingerprint,
-      p_source_refs: state.sourceRefs,
-      p_qc_report_id: state.latestQcReport?.id ?? null,
-      p_approval_id: isFinal ? (state.latestApproval?.id ?? null) : null,
+      p_source_fingerprint: exportState.sourceFingerprint,
+      p_source_refs: exportState.sourceRefs,
+      p_qc_report_id: exportState.latestQcReport?.id ?? null,
+      p_approval_id: isFinal ? (exportState.latestApproval?.id ?? null) : null,
       p_is_final: isFinal,
       p_ruleset_version: KDP_RULESET_METADATA.version,
       p_created_from_revision: createdFromRevision,
     });
 
-    if (!rpcStart.error && rpcStart.data) {
-      reservedRow = rpcStart.data as Record<string, unknown>;
-      nextVersion = Number(reservedRow.version_number ?? 1);
-      storagePath = String(
-        reservedRow.storage_path ??
-          `${req.user!.id}/${idParsed.data}/exports/${export_type}-v${nextVersion}.pdf`,
-      );
-    } else {
-      const { data: prevExports } = await client
-        .from('exports')
-        .select('version_number')
-        .eq('book_id', idParsed.data)
-        .eq('user_id', req.user!.id)
-        .eq('export_type', export_type)
-        .order('version_number', { ascending: false })
-        .limit(1);
-      nextVersion = ((prevExports?.[0]?.version_number as number | undefined) ?? 0) + 1;
-      storagePath = `${req.user!.id}/${idParsed.data}/exports/${export_type}-v${nextVersion}.pdf`;
+    const reservedRaw = rpcStart.data as Record<string, unknown> | null;
+    if (
+      rpcStart.error ||
+      !reservedRaw ||
+      typeof reservedRaw.id !== 'string' ||
+      !reservedRaw.id ||
+      typeof reservedRaw.version_number !== 'number' ||
+      !Number.isInteger(reservedRaw.version_number) ||
+      reservedRaw.version_number < 1
+    ) {
+      const code = String(rpcStart.error?.code ?? '');
+      const status =
+        code === '42501'
+          ? 401
+          : code === 'P0002'
+            ? 404
+            : code === '22023'
+              ? 400
+              : 503;
+      res.status(status).json({
+        error: 'export_reservation_failed',
+        message:
+          rpcStart.error?.message ||
+          'Atomic export reservation failed (start_production_export RPC returned no valid reservation). Ensure migration 0009 is applied. No PDF was generated or uploaded.',
+      });
+      return;
     }
+
+    const reservedId = reservedRaw.id;
+    const nextVersion = reservedRaw.version_number;
+    const expectedStoragePrefix = `${req.user!.id}/${idParsed.data}/`;
+    const storagePath =
+      typeof reservedRaw.storage_path === 'string' && reservedRaw.storage_path.startsWith(expectedStoragePrefix)
+        ? reservedRaw.storage_path
+        : `${req.user!.id}/${idParsed.data}/exports/${export_type}-v${nextVersion}.pdf`;
 
     const fileName = slugifyExportFileName(
       String(book.title ?? 'myboo-book'),
@@ -5279,31 +5352,11 @@ export function createApiApp(deps: ApiAppDeps = {}): express.Express {
         ...(extra?.preflightReport ? { preflight_report: extra.preflightReport } : {}),
         ...(extra?.validationReport ? { validation_report: extra.validationReport } : {}),
       };
-      if (reservedRow?.id) {
-        await client
-          .from('exports')
-          .update(payload)
-          .eq('id', String(reservedRow.id))
-          .eq('user_id', req.user!.id);
-      } else {
-        await client.from('exports').insert({
-          book_id: idParsed.data,
-          user_id: req.user!.id,
-          export_type,
-          version_number: nextVersion,
-          storage_path: storagePath,
-          trim_size: effectiveConfig.trim_size,
-          ruleset_version: KDP_RULESET_METADATA.version,
-          created_from_revision: createdFromRevision,
-          production_config: effectiveConfig,
-          source_fingerprint: state.sourceFingerprint,
-          source_refs: state.sourceRefs,
-          qc_report_id: state.latestQcReport?.id ?? null,
-          approval_id: isFinal ? (state.latestApproval?.id ?? null) : null,
-          is_final: isFinal,
-          ...payload,
-        });
-      }
+      await client
+        .from('exports')
+        .update(payload)
+        .eq('id', reservedId)
+        .eq('user_id', req.user!.id);
     };
 
     try {
@@ -5446,10 +5499,10 @@ export function createApiApp(deps: ApiAppDeps = {}): express.Express {
         ruleset_version: result.rulesetVersion,
         created_from_revision: createdFromRevision,
         production_config: effectiveConfig,
-        source_fingerprint: state.sourceFingerprint,
-        source_refs: state.sourceRefs,
-        qc_report_id: state.latestQcReport?.id ?? null,
-        approval_id: isFinal ? (state.latestApproval?.id ?? null) : null,
+        source_fingerprint: exportState.sourceFingerprint,
+        source_refs: exportState.sourceRefs,
+        qc_report_id: exportState.latestQcReport?.id ?? null,
+        approval_id: isFinal ? (exportState.latestApproval?.id ?? null) : null,
         preflight_report: preflight,
         validation_report: validationReport,
         is_final: isFinal,
@@ -5459,25 +5512,13 @@ export function createApiApp(deps: ApiAppDeps = {}): express.Express {
         completed_at: new Date().toISOString(),
       };
 
-      const saveRes = reservedRow?.id
-        ? await client
-            .from('exports')
-            .update(finalFields)
-            .eq('id', String(reservedRow.id))
-            .eq('user_id', req.user!.id)
-            .select('*')
-            .single()
-        : await client
-            .from('exports')
-            .insert({
-              book_id: idParsed.data,
-              user_id: req.user!.id,
-              export_type,
-              version_number: nextVersion,
-              ...finalFields,
-            })
-            .select('*')
-            .single();
+      const saveRes = await client
+        .from('exports')
+        .update(finalFields)
+        .eq('id', reservedId)
+        .eq('user_id', req.user!.id)
+        .select('*')
+        .single();
 
       if (saveRes.error || !saveRes.data) {
         res.status(500).json({ error: 'record_failed', message: 'PDF uploaded but export record could not be saved.' });
@@ -5500,7 +5541,7 @@ export function createApiApp(deps: ApiAppDeps = {}): express.Express {
           sha256: result.sha256,
           mode: isFinal ? 'final' : 'proof',
           preflight_status: preflight.status,
-          source_fingerprint: state.sourceFingerprint,
+          source_fingerprint: exportState.sourceFingerprint,
         },
       });
 
@@ -6257,6 +6298,1082 @@ export function createApiApp(deps: ApiAppDeps = {}): express.Express {
       }
 
       res.json({ suggestion: updated });
+    },
+  );
+
+  // ===========================================================================
+  // Phase 9 — Publishing Manager Routes (honest manual KDP workflow)
+  // ===========================================================================
+
+  const marketplaceCodeParamSchema = z
+    .string()
+    .trim()
+    .min(2)
+    .max(60)
+    .regex(/^[a-z0-9._-]+$/i, 'Invalid marketplace code');
+
+  function buildPublishingSnapshot(
+    meta: Record<string, unknown> | null,
+    book: Record<string, unknown>,
+  ) {
+    const rawKeywords = Array.isArray(meta?.keywords) ? meta.keywords : [];
+    const keywords: KeywordItem[] = rawKeywords
+      .map((k) => {
+        if (typeof k === 'string') {
+          return {
+            term: k,
+            relevance: 'medium' as const,
+            intent: '',
+            sourceType: 'user_research' as const,
+            sourceNote: '',
+            researchedDate: '',
+          };
+        }
+        if (k && typeof k === 'object' && typeof (k as { term?: unknown }).term === 'string') {
+          const obj = k as Record<string, unknown>;
+          return {
+            term: String(obj.term),
+            relevance:
+              obj.relevance === 'high' || obj.relevance === 'low' ? obj.relevance : ('medium' as const),
+            intent: String(obj.intent ?? ''),
+            sourceType:
+              obj.sourceType === 'sourced' || obj.sourceType === 'ai_suggestion'
+                ? obj.sourceType
+                : ('user_research' as const),
+            sourceNote: String(obj.sourceNote ?? ''),
+            researchedDate: String(obj.researchedDate ?? ''),
+          };
+        }
+        return null;
+      })
+      .filter((k): k is KeywordItem => k !== null);
+
+    const rawCategories = Array.isArray(meta?.categories_detail) ? meta.categories_detail : [];
+    const categoriesDetail: CategoryDetail[] = rawCategories
+      .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object' && (c as { path?: unknown }).path))
+      .map((c) => ({
+        code: String(c.code ?? ''),
+        path: String(c.path),
+        marketplace: String(c.marketplace ?? meta?.primary_marketplace ?? 'amazon.com'),
+        sourceType:
+          c.sourceType === 'sourced' || c.sourceType === 'ai_suggestion'
+            ? c.sourceType
+            : ('user_research' as const),
+        note: String(c.note ?? ''),
+      }));
+
+    const fallbackCategories =
+      categoriesDetail.length === 0 && Array.isArray(meta?.kdp_categories)
+        ? (meta.kdp_categories as unknown[])
+            .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+            .map((p) => ({
+              code: '',
+              path: p,
+              marketplace: String(meta?.primary_marketplace ?? 'amazon.com'),
+              sourceType: 'user_research' as const,
+              note: '',
+            }))
+        : categoriesDetail;
+
+    const publishingProfile: PublishingProfileId =
+      meta?.publishing_profile === 'amazon_kdp_hardcover' || meta?.publishing_profile === 'generic_print'
+        ? meta.publishing_profile
+        : book.book_format === 'hardcover'
+          ? 'amazon_kdp_hardcover'
+          : 'amazon_kdp_paperback';
+
+    const isbnSource: IsbnSource =
+      meta?.isbn_source === 'user_owned' ||
+      meta?.isbn_source === 'platform_assigned' ||
+      meta?.isbn_source === 'not_required'
+        ? meta.isbn_source
+        : 'pending';
+
+    return {
+      publishing_profile: publishingProfile,
+      title: String(meta?.title || book.title || ''),
+      subtitle: String(meta?.subtitle ?? book.subtitle ?? ''),
+      author_name: String(meta?.author_name || book.author_name || ''),
+      contributors: Array.isArray(meta?.contributors) ? meta.contributors : [],
+      publisher_imprint: String(meta?.publisher_imprint || book.publisher_name || ''),
+      description: String(meta?.description ?? book.description ?? ''),
+      reading_age_min:
+        typeof meta?.reading_age_min === 'number' ? meta.reading_age_min : null,
+      reading_age_max:
+        typeof meta?.reading_age_max === 'number' ? meta.reading_age_max : null,
+      grade_range: String(meta?.grade_range ?? ''),
+      language: String(meta?.language || book.language || 'en'),
+      edition_number:
+        typeof meta?.edition_number === 'number' && meta.edition_number >= 1 ? meta.edition_number : 1,
+      series_name: String(meta?.series_name ?? ''),
+      series_volume: String(meta?.series_volume ?? ''),
+      planned_publication_date:
+        typeof meta?.planned_publication_date === 'string' ? meta.planned_publication_date : null,
+      isbn: String(meta?.isbn || book.isbn || ''),
+      isbn_source: isbnSource,
+      isbn_format: String(meta?.isbn_format ?? ''),
+      isbn_assigned_date:
+        typeof meta?.isbn_assigned_date === 'string' ? meta.isbn_assigned_date : null,
+      keywords,
+      categories_detail: fallbackCategories,
+      subjects: Array.isArray(meta?.subjects) ? (meta.subjects as string[]) : [],
+      primary_marketplace: String(meta?.primary_marketplace || 'amazon.com'),
+      pricing_notes: String(meta?.pricing_notes ?? ''),
+      ai_disclosure_status: String(meta?.ai_disclosure_status || 'unknown'),
+      ai_disclosure_notes: String(meta?.ai_disclosure_notes ?? ''),
+      external_book_url: String(meta?.external_book_url ?? ''),
+      external_identifier: String(meta?.external_identifier ?? ''),
+      publishing_status: String(meta?.publishing_status || 'draft'),
+      published_at: typeof meta?.published_at === 'string' ? meta.published_at : null,
+      revision_number:
+        typeof meta?.revision_number === 'number' && meta.revision_number >= 1 ? meta.revision_number : 1,
+      checklist: normalizeChecklist(meta?.checklist),
+      updated_at: typeof meta?.updated_at === 'string' ? meta.updated_at : null,
+    };
+  }
+
+  async function appendMetadataVersion(
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    client: any,
+    bookId: string,
+    userId: string,
+    snapshot: Record<string, unknown>,
+    changeSummary: string,
+    sourceKind: 'manual' | 'restore' | 'ai_approved',
+  ) {
+    const { data: latest } = await client
+      .from('publishing_metadata_versions')
+      .select('version_number')
+      .eq('book_id', bookId)
+      .eq('user_id', userId)
+      .order('version_number', { ascending: false })
+      .limit(1);
+    const nextVersion =
+      Array.isArray(latest) && latest[0] && typeof latest[0].version_number === 'number'
+        ? latest[0].version_number + 1
+        : 1;
+    const { data: inserted } = await client
+      .from('publishing_metadata_versions')
+      .insert({
+        book_id: bookId,
+        user_id: userId,
+        version_number: nextVersion,
+        change_summary: changeSummary.slice(0, 240),
+        snapshot,
+        description_text: String(snapshot.description ?? ''),
+        source_kind: sourceKind,
+      })
+      .select('*')
+      .single();
+    return inserted ?? null;
+  }
+
+  app.get('/api/books/:id/publishing/overview', auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+
+    const prodState = await loadBookProductionState(client, idParsed.data, req.user!.id);
+    if (!prodState) {
+      res.status(404).json({ error: 'not_found', message: 'Book not found.' });
+      return;
+    }
+
+    const [
+      { data: metaRow },
+      { data: marketplaces },
+      { data: statusHistory },
+      { data: versions },
+      { data: aiSuggestions },
+      { data: rawExports },
+    ] = await Promise.all([
+      client
+        .from('publishing_metadata')
+        .select('*')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle(),
+      client
+        .from('publishing_marketplaces')
+        .select('*')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .order('marketplace_code', { ascending: true }),
+      client
+        .from('publishing_status_history')
+        .select('*')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .order('created_at', { ascending: false })
+        .limit(50),
+      client
+        .from('publishing_metadata_versions')
+        .select('*')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .order('version_number', { ascending: false })
+        .limit(30),
+      client
+        .from('publishing_ai_suggestions')
+        .select('*')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .order('created_at', { ascending: false })
+        .limit(20),
+      client
+        .from('exports')
+        .select('*')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .order('created_at', { ascending: false })
+        .limit(40),
+    ]);
+
+    const metadata = buildPublishingSnapshot(
+      (metaRow as Record<string, unknown> | null) ?? null,
+      prodState.book as unknown as Record<string, unknown>,
+    );
+
+    const exportsWithOutdated = (rawExports ?? []).map((exp: Record<string, unknown>) => ({
+      ...exp,
+      is_outdated: isExportOutdated(exp, prodState.sourceFingerprint, prodState.latestSourceChangeAt),
+    }));
+
+    const descriptionAnalysis = analyzeDescriptionQuality(
+      metadata.description,
+      metadata.reading_age_min,
+      metadata.reading_age_max,
+    );
+    const keywordAnalysis = analyzeKeywords(metadata.keywords, metadata.title, metadata.subtitle);
+    const isbnValidation = validateIsbn(metadata.isbn);
+    const readiness = evaluatePublishingReadiness({
+      publishingProfile: metadata.publishing_profile,
+      bookFormat: String(prodState.config.book_format ?? prodState.book.book_format ?? 'paperback'),
+      title: metadata.title,
+      authorName: metadata.author_name,
+      description: metadata.description,
+      language: metadata.language,
+      readingAgeMin: metadata.reading_age_min,
+      readingAgeMax: metadata.reading_age_max,
+      isbn: metadata.isbn,
+      isbnSource: metadata.isbn_source,
+      keywords: metadata.keywords,
+      categoriesDetail: metadata.categories_detail,
+      aiDisclosureStatus: metadata.ai_disclosure_status,
+      kdpValid: prodState.kdpEvaluation.errors.length === 0,
+      kdpErrorSummary:
+        prodState.kdpEvaluation.errors.length > 0 ? prodState.kdpEvaluation.errors[0].message : null,
+      approvalGateState: prodState.gate.state,
+      currentSourceFingerprint: prodState.sourceFingerprint,
+      exports: exportsWithOutdated,
+    });
+
+    const advisor = getPublishingAdvisor();
+
+    res.json({
+      book: {
+        id: prodState.book.id,
+        title: prodState.book.title,
+        subtitle: prodState.book.subtitle,
+        book_format: prodState.config.book_format ?? prodState.book.book_format,
+        trim_size: prodState.config.trim_size ?? prodState.book.trim_size,
+        interior_type: prodState.config.interior_type ?? prodState.book.interior_type,
+        paper_type: prodState.config.paper_type ?? prodState.book.paper_type,
+        ink_type: prodState.config.ink_type ?? prodState.book.ink_type,
+        bleed_config: prodState.config.bleed_config ?? prodState.book.bleed_config,
+        target_page_count: prodState.book.target_page_count,
+      },
+      metadata,
+      descriptionAnalysis,
+      keywordAnalysis,
+      isbnValidation,
+      readiness,
+      production: {
+        sourceFingerprint: prodState.sourceFingerprint,
+        approvalGateState: prodState.gate.state,
+        kdpValid: prodState.kdpEvaluation.errors.length === 0,
+        kdpErrors: prodState.kdpEvaluation.errors,
+        latestQcReport: prodState.latestQcReport,
+        latestApproval: prodState.latestApproval,
+        exports: exportsWithOutdated,
+      },
+      marketplaces: marketplaces ?? [],
+      statusHistory: statusHistory ?? [],
+      versions: versions ?? [],
+      aiSuggestions: aiSuggestions ?? [],
+      aiConfigured: advisor.isConfigured(),
+      ruleset: KDP_LISTING_RULESET,
+      profiles: PUBLISHING_PROFILES,
+      supportedMarketplaces: AMAZON_MARKETPLACES,
+      manualSubmissionDisclaimer:
+        'MyBoo does not connect directly to Amazon KDP upload or publishing APIs. Always download your final PDFs, upload manually in kdp.amazon.com, and validate every page in KDP Print Previewer.',
+    });
+  });
+
+  app.put('/api/books/:id/publishing/metadata', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const parsed = PublishingMetadataUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'validation_failed',
+        message: 'Invalid publishing metadata payload.',
+        issues: parsed.error.flatten().fieldErrors,
+      });
+      return;
+    }
+
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+
+    const { data: book } = await client
+      .from('books')
+      .select('id, user_id, title, subtitle, author_name, publisher_name, description, language, isbn, book_format')
+      .eq('id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+    if (!book) {
+      res.status(404).json({ error: 'not_found', message: 'Book not found.' });
+      return;
+    }
+
+    // Validate ISBN checksum explicitly if provided
+    let normalizedIsbn: string | undefined;
+    let isbnFormat: string | undefined;
+    if (parsed.data.isbn !== undefined) {
+      const check = validateIsbn(parsed.data.isbn);
+      if (!check.valid) {
+        res.status(422).json({ error: 'invalid_isbn', message: check.error ?? 'Invalid ISBN checksum.' });
+        return;
+      }
+      normalizedIsbn = check.normalized;
+      isbnFormat = check.format ?? '';
+    }
+
+    // Validate reading age range order
+    if (
+      parsed.data.reading_age_min !== undefined &&
+      parsed.data.reading_age_min !== null &&
+      parsed.data.reading_age_max !== undefined &&
+      parsed.data.reading_age_max !== null &&
+      parsed.data.reading_age_min > parsed.data.reading_age_max
+    ) {
+      res.status(422).json({
+        error: 'invalid_age_range',
+        message: 'Minimum reading age cannot exceed maximum reading age.',
+      });
+      return;
+    }
+
+    const { data: existing } = await client
+      .from('publishing_metadata')
+      .select('*')
+      .eq('book_id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+
+    const current = buildPublishingSnapshot(
+      (existing as Record<string, unknown> | null) ?? null,
+      book as Record<string, unknown>,
+    );
+
+    const nextProfile = parsed.data.publishing_profile ?? current.publishing_profile;
+    const profileObj = PUBLISHING_PROFILES.find((p) => p.id === nextProfile);
+    if (profileObj && profileObj.platform === 'amazon_kdp' && book.book_format && book.book_format !== profileObj.format) {
+      res.status(422).json({
+        error: 'profile_format_conflict',
+        message: `Publishing profile "${profileObj.label}" conflicts with book format "${book.book_format}". Update the book format or choose a matching profile.`,
+      });
+      return;
+    }
+
+    const { change_summary, ...fields } = parsed.data;
+    const categoriesDetail = fields.categories_detail ?? current.categories_detail;
+    const nextRow: Record<string, unknown> = {
+      book_id: idParsed.data,
+      user_id: req.user!.id,
+      publishing_profile: nextProfile,
+      title: fields.title ?? current.title,
+      subtitle: fields.subtitle ?? current.subtitle,
+      author_name: fields.author_name ?? current.author_name,
+      contributors: fields.contributors ?? current.contributors,
+      publisher_imprint: fields.publisher_imprint ?? current.publisher_imprint,
+      description: fields.description ?? current.description,
+      reading_age_min: fields.reading_age_min !== undefined ? fields.reading_age_min : current.reading_age_min,
+      reading_age_max: fields.reading_age_max !== undefined ? fields.reading_age_max : current.reading_age_max,
+      grade_range: fields.grade_range ?? current.grade_range,
+      language: fields.language ?? current.language,
+      edition_number: fields.edition_number ?? current.edition_number,
+      series_name: fields.series_name ?? current.series_name,
+      series_volume: fields.series_volume ?? current.series_volume,
+      planned_publication_date:
+        fields.planned_publication_date === ''
+          ? null
+          : fields.planned_publication_date !== undefined
+            ? fields.planned_publication_date
+            : current.planned_publication_date,
+      isbn: normalizedIsbn !== undefined ? normalizedIsbn : current.isbn,
+      isbn_source: fields.isbn_source ?? current.isbn_source,
+      isbn_format: isbnFormat !== undefined ? isbnFormat : current.isbn_format,
+      isbn_assigned_date:
+        fields.isbn_assigned_date === ''
+          ? null
+          : fields.isbn_assigned_date !== undefined
+            ? fields.isbn_assigned_date
+            : current.isbn_assigned_date,
+      keywords: fields.keywords ?? current.keywords,
+      categories_detail: categoriesDetail,
+      kdp_categories: categoriesDetail.map((c) => c.path),
+      subjects: fields.subjects ?? current.subjects,
+      primary_marketplace: fields.primary_marketplace ?? current.primary_marketplace,
+      pricing_notes: fields.pricing_notes ?? current.pricing_notes,
+      ai_disclosure_status: fields.ai_disclosure_status ?? current.ai_disclosure_status,
+      ai_disclosure_notes: fields.ai_disclosure_notes ?? current.ai_disclosure_notes,
+      external_book_url: fields.external_book_url ?? current.external_book_url,
+      external_identifier: fields.external_identifier ?? current.external_identifier,
+      publishing_status: current.publishing_status,
+      checklist: current.checklist,
+      revision_number: current.revision_number + 1,
+    };
+
+    const { data: saved, error: saveErr } = await client
+      .from('publishing_metadata')
+      .upsert(nextRow, { onConflict: 'book_id' })
+      .select('*')
+      .single();
+
+    if (saveErr || !saved) {
+      res.status(500).json({ error: 'save_failed', message: 'Could not save publishing metadata.' });
+      return;
+    }
+
+    const version = await appendMetadataVersion(
+      client,
+      idParsed.data,
+      req.user!.id,
+      nextRow,
+      change_summary || 'Saved publishing metadata draft',
+      'manual',
+    );
+
+    const metadata = buildPublishingSnapshot(saved as Record<string, unknown>, book as Record<string, unknown>);
+    res.json({
+      metadata,
+      version,
+      descriptionAnalysis: analyzeDescriptionQuality(
+        metadata.description,
+        metadata.reading_age_min,
+        metadata.reading_age_max,
+      ),
+      keywordAnalysis: analyzeKeywords(metadata.keywords, metadata.title, metadata.subtitle),
+      isbnValidation: validateIsbn(metadata.isbn),
+    });
+  });
+
+  app.get('/api/books/:id/publishing/versions', auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data: book } = await client
+      .from('books')
+      .select('id')
+      .eq('id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+    if (!book) {
+      res.status(404).json({ error: 'not_found' });
+      return;
+    }
+    const { data: versions, error } = await client
+      .from('publishing_metadata_versions')
+      .select('*')
+      .eq('book_id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .order('version_number', { ascending: false })
+      .limit(50);
+    if (error) {
+      res.status(500).json({ error: 'fetch_failed' });
+      return;
+    }
+    res.json({ versions: versions ?? [] });
+  });
+
+  app.post(
+    '/api/books/:id/publishing/versions/:versionId/restore',
+    writeLimiter,
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const verParsed = uuidParamSchema.safeParse(req.params.versionId);
+      if (!idParsed.success || !verParsed.success) {
+        res.status(400).json({ error: 'invalid_id' });
+        return;
+      }
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+
+      const { data: targetVer } = await client
+        .from('publishing_metadata_versions')
+        .select('*')
+        .eq('id', verParsed.data)
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+
+      if (!targetVer) {
+        res.status(404).json({ error: 'not_found', message: 'Metadata version not found.' });
+        return;
+      }
+
+      const snap = (targetVer.snapshot ?? {}) as Record<string, unknown>;
+      const { data: existing } = await client
+        .from('publishing_metadata')
+        .select('revision_number, publishing_status, checklist')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+
+      const nextRev =
+        existing && typeof existing.revision_number === 'number' ? existing.revision_number + 1 : 1;
+
+      const restoredRow: Record<string, unknown> = {
+        book_id: idParsed.data,
+        user_id: req.user!.id,
+        publishing_profile: snap.publishing_profile ?? 'amazon_kdp_paperback',
+        title: snap.title ?? '',
+        subtitle: snap.subtitle ?? '',
+        author_name: snap.author_name ?? '',
+        contributors: snap.contributors ?? [],
+        publisher_imprint: snap.publisher_imprint ?? '',
+        description: snap.description ?? targetVer.description_text ?? '',
+        reading_age_min: snap.reading_age_min ?? null,
+        reading_age_max: snap.reading_age_max ?? null,
+        grade_range: snap.grade_range ?? '',
+        language: snap.language ?? 'en',
+        edition_number: snap.edition_number ?? 1,
+        series_name: snap.series_name ?? '',
+        series_volume: snap.series_volume ?? '',
+        planned_publication_date: snap.planned_publication_date ?? null,
+        isbn: snap.isbn ?? '',
+        isbn_source: snap.isbn_source ?? 'pending',
+        isbn_format: snap.isbn_format ?? '',
+        isbn_assigned_date: snap.isbn_assigned_date ?? null,
+        keywords: snap.keywords ?? [],
+        categories_detail: snap.categories_detail ?? [],
+        kdp_categories: Array.isArray(snap.categories_detail)
+          ? (snap.categories_detail as Array<{ path?: string }>).map((c) => c.path ?? '').filter(Boolean)
+          : [],
+        subjects: snap.subjects ?? [],
+        primary_marketplace: snap.primary_marketplace ?? 'amazon.com',
+        pricing_notes: snap.pricing_notes ?? '',
+        ai_disclosure_status: snap.ai_disclosure_status ?? 'unknown',
+        ai_disclosure_notes: snap.ai_disclosure_notes ?? '',
+        external_book_url: snap.external_book_url ?? '',
+        external_identifier: snap.external_identifier ?? '',
+        publishing_status: existing?.publishing_status ?? 'draft',
+        checklist: existing?.checklist ?? normalizeChecklist([]),
+        revision_number: nextRev,
+      };
+
+      const { data: saved, error: saveErr } = await client
+        .from('publishing_metadata')
+        .upsert(restoredRow, { onConflict: 'book_id' })
+        .select('*')
+        .single();
+
+      if (saveErr || !saved) {
+        res.status(500).json({ error: 'restore_failed', message: 'Could not restore metadata version.' });
+        return;
+      }
+
+      const newVer = await appendMetadataVersion(
+        client,
+        idParsed.data,
+        req.user!.id,
+        restoredRow,
+        `Restored from version v${targetVer.version_number}`,
+        'restore',
+      );
+      res.json({ metadata: saved, version: newVer });
+    },
+  );
+
+  app.put('/api/books/:id/publishing/checklist', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const parsed = ChecklistUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+    const { data: book } = await client
+      .from('books')
+      .select('id')
+      .eq('id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+    if (!book) {
+      res.status(404).json({ error: 'not_found' });
+      return;
+    }
+
+    const { data: existing } = await client
+      .from('publishing_metadata')
+      .select('*')
+      .eq('book_id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+
+    const currentChecklist = normalizeChecklist(existing?.checklist);
+    const updatesById = new Map(parsed.data.items.map((i) => [i.id, i]));
+    const nowIso = new Date().toISOString();
+    const nextChecklist = currentChecklist.map((item) => {
+      const upd = updatesById.get(item.id);
+      if (!upd) return item;
+      return {
+        ...item,
+        state: upd.state,
+        note: upd.note,
+        completed_at:
+          upd.state === 'completed'
+            ? item.completed_at ?? nowIso
+            : null,
+      };
+    });
+
+    const { data: saved, error } = await client
+      .from('publishing_metadata')
+      .upsert(
+        {
+          book_id: idParsed.data,
+          user_id: req.user!.id,
+          checklist: nextChecklist,
+        },
+        { onConflict: 'book_id' },
+      )
+      .select('checklist')
+      .single();
+
+    if (error || !saved) {
+      res.status(500).json({ error: 'save_failed', message: 'Could not update publishing checklist.' });
+      return;
+    }
+    res.json({ checklist: saved.checklist });
+  });
+
+  app.put(
+    '/api/books/:id/publishing/marketplaces/:marketplaceCode',
+    writeLimiter,
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const codeParsed = marketplaceCodeParamSchema.safeParse(req.params.marketplaceCode);
+      if (!idParsed.success || !codeParsed.success) {
+        res.status(400).json({ error: 'invalid_params' });
+        return;
+      }
+      const parsed = MarketplaceUpsertSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
+        return;
+      }
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+      const { data: book } = await client
+        .from('books')
+        .select('id')
+        .eq('id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+      if (!book) {
+        res.status(404).json({ error: 'not_found' });
+        return;
+      }
+
+      const { data: saved, error } = await client
+        .from('publishing_marketplaces')
+        .upsert(
+          {
+            book_id: idParsed.data,
+            user_id: req.user!.id,
+            marketplace_code: codeParsed.data.toLowerCase(),
+            ...parsed.data,
+          },
+          { onConflict: 'book_id,marketplace_code' },
+        )
+        .select('*')
+        .single();
+
+      if (error || !saved) {
+        res.status(500).json({ error: 'save_failed', message: 'Could not save marketplace entry.' });
+        return;
+      }
+      res.json({ marketplace: saved });
+    },
+  );
+
+  app.delete(
+    '/api/books/:id/publishing/marketplaces/:marketplaceCode',
+    writeLimiter,
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const codeParsed = marketplaceCodeParamSchema.safeParse(req.params.marketplaceCode);
+      if (!idParsed.success || !codeParsed.success) {
+        res.status(400).json({ error: 'invalid_params' });
+        return;
+      }
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+      const { error } = await client
+        .from('publishing_marketplaces')
+        .delete()
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .eq('marketplace_code', codeParsed.data.toLowerCase());
+      if (error) {
+        res.status(500).json({ error: 'delete_failed' });
+        return;
+      }
+      res.json({ deleted: true });
+    },
+  );
+
+  app.post('/api/books/:id/publishing/status', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const parsed = PublishingStatusTransitionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+
+    const prodState = await loadBookProductionState(client, idParsed.data, req.user!.id);
+    if (!prodState) {
+      res.status(404).json({ error: 'not_found', message: 'Book not found.' });
+      return;
+    }
+
+    const [{ data: metaRow }, { data: rawExports }] = await Promise.all([
+      client
+        .from('publishing_metadata')
+        .select('*')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle(),
+      client
+        .from('exports')
+        .select('*')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .order('created_at', { ascending: false })
+        .limit(40),
+    ]);
+
+    const metadata = buildPublishingSnapshot(
+      (metaRow as Record<string, unknown> | null) ?? null,
+      prodState.book as unknown as Record<string, unknown>,
+    );
+    const exportsWithOutdated = (rawExports ?? []).map((exp: Record<string, unknown>) => ({
+      ...exp,
+      is_outdated: isExportOutdated(exp, prodState.sourceFingerprint, prodState.latestSourceChangeAt),
+    }));
+
+    const readiness = evaluatePublishingReadiness({
+      publishingProfile: metadata.publishing_profile,
+      bookFormat: String(prodState.config.book_format ?? prodState.book.book_format ?? 'paperback'),
+      title: metadata.title,
+      authorName: metadata.author_name,
+      description: metadata.description,
+      language: metadata.language,
+      readingAgeMin: metadata.reading_age_min,
+      readingAgeMax: metadata.reading_age_max,
+      isbn: metadata.isbn,
+      isbnSource: metadata.isbn_source,
+      keywords: metadata.keywords,
+      categoriesDetail: metadata.categories_detail,
+      aiDisclosureStatus: metadata.ai_disclosure_status,
+      kdpValid: prodState.kdpEvaluation.errors.length === 0,
+      kdpErrorSummary:
+        prodState.kdpEvaluation.errors.length > 0 ? prodState.kdpEvaluation.errors[0].message : null,
+      approvalGateState: prodState.gate.state,
+      currentSourceFingerprint: prodState.sourceFingerprint,
+      exports: exportsWithOutdated,
+    });
+
+    if (
+      parsed.data.to_status === 'ready_for_upload' &&
+      readiness.blockingCount > 0
+    ) {
+      const failingLabels = readiness.checks.filter((c) => c.status === 'fail').map((c) => c.label);
+      res.status(409).json({
+        error: 'readiness_blocked',
+        message: `Resolve blocking readiness checks before marking Ready for Upload: ${failingLabels.join(', ')}.`,
+        blockingChecks: readiness.checks.filter((c) => c.status === 'fail'),
+      });
+      return;
+    }
+
+    const { data: rpcRow, error: rpcErr } = await client.rpc('record_publishing_status_change', {
+      p_book_id: idParsed.data,
+      p_to_status: parsed.data.to_status,
+      p_note: parsed.data.note,
+      p_isbn_snapshot: metadata.isbn,
+      p_marketplace_code: parsed.data.marketplace_code || metadata.primary_marketplace,
+      p_edition_number: metadata.edition_number,
+      p_interior_export_id: parsed.data.interior_export_id ?? readiness.latestValidInteriorExportId,
+      p_cover_export_id: parsed.data.cover_export_id ?? readiness.latestValidCoverExportId,
+      p_external_book_url: parsed.data.external_book_url || metadata.external_book_url,
+      p_external_identifier: parsed.data.external_identifier || metadata.external_identifier,
+    });
+
+    if (rpcErr || !rpcRow) {
+      res.status(503).json({
+        error: 'status_update_failed',
+        message: rpcErr?.message ?? 'Could not record publishing status transition. Ensure migration 0010 is applied.',
+      });
+      return;
+    }
+
+    res.status(201).json({ historyEntry: rpcRow, publishingStatus: parsed.data.to_status });
+  });
+
+  app.post(
+    '/api/books/:id/publishing/ai-assist',
+    aiGenerationLimiter,
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      if (!idParsed.success) {
+        res.status(400).json({ error: 'invalid_id' });
+        return;
+      }
+      const parsed = AiPublishingAssistSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
+        return;
+      }
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+      const { data: book } = await client
+        .from('books')
+        .select('id, title, subtitle, author_name, description, language')
+        .eq('id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+      if (!book) {
+        res.status(404).json({ error: 'not_found' });
+        return;
+      }
+
+      const advisor = getPublishingAdvisor();
+      if (!advisor.isConfigured()) {
+        res.status(503).json({
+          error: 'provider_not_configured',
+          message: 'No server-side AI provider key (GEMINI_API_KEY) is configured for publishing assistance.',
+        });
+        return;
+      }
+
+      const { data: metaRow } = await client
+        .from('publishing_metadata')
+        .select('*')
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+      const metadata = buildPublishingSnapshot(
+        (metaRow as Record<string, unknown> | null) ?? null,
+        book as Record<string, unknown>,
+      );
+
+      try {
+        const result = await advisor.advise({
+          taskType: parsed.data.task_type,
+          bookTitle: metadata.title,
+          subtitle: metadata.subtitle,
+          authorName: metadata.author_name,
+          language: metadata.language,
+          readingAgeMin: metadata.reading_age_min,
+          readingAgeMax: metadata.reading_age_max,
+          description: metadata.description,
+          keywords: metadata.keywords.map((k) => k.term),
+          categories: metadata.categories_detail.map((c) => c.path),
+          focusNote: parsed.data.focus_note,
+        });
+
+        const { data: inserted, error: insertErr } = await client
+          .from('publishing_ai_suggestions')
+          .insert({
+            book_id: idParsed.data,
+            user_id: req.user!.id,
+            task_type: parsed.data.task_type,
+            status: 'pending',
+            provider: result.provider,
+            model: result.model,
+            proposal: result.proposal,
+            review_note: '',
+          })
+          .select('*')
+          .single();
+
+        if (insertErr || !inserted) {
+          res.status(500).json({ error: 'save_failed', message: 'Suggestion generated but could not be saved.' });
+          return;
+        }
+        res.status(201).json({ suggestion: inserted });
+      } catch (err) {
+        if (err instanceof WriterProviderError) {
+          res.status(err.statusCode).json({ error: err.code, message: err.message });
+          return;
+        }
+        res.status(502).json({
+          error: 'publishing_ai_failed',
+          message: err instanceof Error ? err.message : 'Publishing AI assistance failed.',
+        });
+      }
+    },
+  );
+
+  app.post(
+    '/api/books/:id/publishing/ai-suggestions/:suggestionId/review',
+    writeLimiter,
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const sugParsed = uuidParamSchema.safeParse(req.params.suggestionId);
+      if (!idParsed.success || !sugParsed.success) {
+        res.status(400).json({ error: 'invalid_id' });
+        return;
+      }
+      const parsed = AiSuggestionReviewSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
+        return;
+      }
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+
+      const { data: suggestion } = await client
+        .from('publishing_ai_suggestions')
+        .select('*')
+        .eq('id', sugParsed.data)
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+
+      if (!suggestion) {
+        res.status(404).json({ error: 'not_found', message: 'AI suggestion not found.' });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const { data: updated, error: updateErr } = await client
+        .from('publishing_ai_suggestions')
+        .update({
+          status: parsed.data.decision,
+          review_note: parsed.data.review_note,
+          reviewed_at: nowIso,
+        })
+        .eq('id', sugParsed.data)
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .select('*')
+        .single();
+
+      if (updateErr || !updated) {
+        res.status(500).json({ error: 'update_failed' });
+        return;
+      }
+
+      let appliedDescription = false;
+      const proposal = (suggestion.proposal ?? {}) as { suggestedDescription?: string };
+      if (
+        parsed.data.decision === 'approved' &&
+        parsed.data.apply_to_description === true &&
+        typeof proposal.suggestedDescription === 'string' &&
+        proposal.suggestedDescription.trim().length > 0
+      ) {
+        const { data: metaExisting } = await client
+          .from('publishing_metadata')
+          .select('*')
+          .eq('book_id', idParsed.data)
+          .eq('user_id', req.user!.id)
+          .maybeSingle();
+        const nextRev =
+          metaExisting && typeof metaExisting.revision_number === 'number'
+            ? metaExisting.revision_number + 1
+            : 1;
+        const merged = {
+          ...(metaExisting ?? {}),
+          book_id: idParsed.data,
+          user_id: req.user!.id,
+          description: proposal.suggestedDescription.trim(),
+          revision_number: nextRev,
+        };
+        await client.from('publishing_metadata').upsert(merged, { onConflict: 'book_id' });
+        await appendMetadataVersion(
+          client,
+          idParsed.data,
+          req.user!.id,
+          merged,
+          'Applied human-approved AI description suggestion',
+          'ai_approved',
+        );
+        appliedDescription = true;
+      }
+
+      res.json({ suggestion: updated, appliedDescription });
     },
   );
 

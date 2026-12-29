@@ -933,3 +933,195 @@ export function createConfiguredQcAdvisor(): QcAdvisorAdapter {
   return new GeminiQcAdvisorAdapter(cfg.geminiApiKey, cfg.aiTextModel, Math.min(cfg.aiRequestTimeoutMs, 30000));
 }
 
+// =============================================================================
+// Phase 9: Optional AI Publishing Advisor (server-side only, never fabricates data)
+// =============================================================================
+
+export interface PublishingAssistInput {
+  taskType:
+    | 'description_improve'
+    | 'keyword_ideas'
+    | 'category_suggestions'
+    | 'metadata_review'
+    | 'consistency_check'
+    | 'age_review'
+    | 'checklist_help';
+  bookTitle: string;
+  subtitle: string;
+  authorName: string;
+  language: string;
+  readingAgeMin: number | null;
+  readingAgeMax: number | null;
+  description: string;
+  keywords: string[];
+  categories: string[];
+  focusNote: string;
+}
+
+export interface PublishingAssistResult {
+  proposal: {
+    summary: string;
+    suggestedDescription?: string;
+    suggestedKeywords: string[];
+    suggestedCategories: string[];
+    findings: string[];
+    caution: string;
+  };
+  provider: string;
+  model: string;
+}
+
+export interface PublishingAdvisorAdapter {
+  readonly name: string;
+  readonly model: string;
+  isConfigured(): boolean;
+  advise(input: PublishingAssistInput): Promise<PublishingAssistResult>;
+}
+
+const PUBLISHING_ADVISOR_SCHEMA = {
+  type: 'object',
+  properties: {
+    summary: { type: 'string' },
+    suggestedDescription: { type: 'string' },
+    suggestedKeywords: { type: 'array', items: { type: 'string' } },
+    suggestedCategories: { type: 'array', items: { type: 'string' } },
+    findings: { type: 'array', items: { type: 'string' } },
+    caution: { type: 'string' },
+  },
+  required: ['summary', 'findings', 'caution'],
+};
+
+class GeminiPublishingAdvisorAdapter implements PublishingAdvisorAdapter {
+  readonly name = 'gemini';
+  readonly model: string;
+  private readonly apiKey: string;
+  private readonly timeoutMs: number;
+
+  constructor(apiKey: string, model: string, timeoutMs = 30000) {
+    this.apiKey = apiKey;
+    this.model = model;
+    this.timeoutMs = timeoutMs;
+  }
+
+  isConfigured(): boolean {
+    return Boolean(this.apiKey && this.apiKey.trim().length > 0);
+  }
+
+  async advise(input: PublishingAssistInput): Promise<PublishingAssistResult> {
+    if (!this.isConfigured()) {
+      throw new WriterProviderError(
+        'provider_not_configured',
+        'No server-side AI provider key (GEMINI_API_KEY) is configured for publishing assistance.',
+        503,
+      );
+    }
+
+    const ai = new GoogleGenAI({
+      apiKey: this.apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+
+    const ageStr =
+      input.readingAgeMin !== null && input.readingAgeMax !== null
+        ? `${input.readingAgeMin}-${input.readingAgeMax}`
+        : 'unspecified';
+
+    const prompt = [
+      `Task: ${input.taskType}`,
+      `Book Title: "${input.bookTitle}"`,
+      `Subtitle: "${input.subtitle}"`,
+      `Author: "${input.authorName}"`,
+      `Language: ${input.language} | Reading age: ${ageStr}`,
+      `Current Description: ${input.description.slice(0, 2000) || '(empty)'}`,
+      `Current Keywords: ${input.keywords.join(', ') || '(none)'}`,
+      `Current Categories: ${input.categories.join(' | ') || '(none)'}`,
+      ...(input.focusNote ? [`User Focus Note: ${input.focusNote}`] : []),
+      '',
+      'Rules:',
+      '- NEVER fabricate search volume, competition scores, sales estimates, rankings, ISBNs, or guaranteed Amazon KDP approval.',
+      '- Label suggestions clearly as ideas requiring human verification.',
+      '- If task is description_improve, provide a clean parent-friendly plain-text suggestedDescription.',
+      '- If task is keyword_ideas, provide up to 7 concise phrases (<=50 chars each) without repeating title words unnecessarily.',
+      '- If task is category_suggestions, provide up to 3 honest Amazon-style category path ideas to verify manually inside KDP.',
+    ].join('\n');
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('Request timeout exceeded')), this.timeoutMs);
+      });
+      const interactionPromise = ai.interactions.create({
+        model: this.model,
+        input: prompt,
+        system_instruction:
+          'You are an honest children’s book publishing preparation editor. Output structured JSON suggestions that require explicit human approval before being applied.',
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: PUBLISHING_ADVISOR_SCHEMA,
+        },
+      });
+      const interaction = await Promise.race([interactionPromise, timeoutPromise]);
+      const rawText = (interaction.output_text ?? '').trim();
+      if (!rawText) {
+        throw new WriterProviderError(
+          'malformed_ai_response',
+          'The AI provider returned an empty publishing suggestion.',
+          502,
+        );
+      }
+      const parsed = JSON.parse(rawText) as Record<string, unknown>;
+      return {
+        proposal: {
+          summary:
+            typeof parsed.summary === 'string' && parsed.summary.trim()
+              ? parsed.summary.trim()
+              : 'Review these publishing suggestions carefully before applying.',
+          suggestedDescription:
+            typeof parsed.suggestedDescription === 'string' && parsed.suggestedDescription.trim()
+              ? parsed.suggestedDescription.trim().slice(0, 4000)
+              : undefined,
+          suggestedKeywords: Array.isArray(parsed.suggestedKeywords)
+            ? parsed.suggestedKeywords
+                .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+                .map((s) => s.trim().slice(0, 50))
+                .slice(0, 7)
+            : [],
+          suggestedCategories: Array.isArray(parsed.suggestedCategories)
+            ? parsed.suggestedCategories
+                .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+                .map((s) => s.trim().slice(0, 200))
+                .slice(0, 3)
+            : [],
+          findings: Array.isArray(parsed.findings)
+            ? parsed.findings
+                .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+                .slice(0, 8)
+            : [],
+          caution:
+            typeof parsed.caution === 'string' && parsed.caution.trim()
+              ? parsed.caution.trim()
+              : 'AI suggestions are unverified ideas — check live Amazon KDP rules and approve changes manually.',
+        },
+        provider: this.name,
+        model: this.model,
+      };
+    } catch (err) {
+      if (err instanceof WriterProviderError) throw err;
+      const mapped = sanitizeProviderErrorMessage(err);
+      throw new WriterProviderError(mapped.code, mapped.message, mapped.statusCode);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+}
+
+export function createConfiguredPublishingAdvisor(): PublishingAdvisorAdapter {
+  const cfg = getServerConfig();
+  return new GeminiPublishingAdvisorAdapter(
+    cfg.geminiApiKey,
+    cfg.aiTextModel,
+    Math.min(cfg.aiRequestTimeoutMs, 30000),
+  );
+}

@@ -52,9 +52,15 @@ MyBoo Book Studio uses **Supabase** exclusively for PostgreSQL persistence, user
     - Immutable `public.production_approvals` (SELECT/INSERT own only, NO UPDATE/DELETE policies) linked to `validation_reports` and canonical `source_fingerprint`.
     - Non-destructive extensions to `public.exports` (`production_config`, `source_fingerprint`, `qc_report_id`, `approval_id`, `source_refs`, `preflight_report`, `is_final`, `paired_export_id`, `failed_stage`, `completed_at`).
     - Atomic `SECURITY INVOKER` (`SET search_path = ''`) RPC `public.start_production_export(...)` locking `public.books` `FOR UPDATE` to serialize sequential export version numbering.
-11. Verify that all **31 tables** exist in **Table Editor** with **RLS enabled**:
-    `profiles`, `projects`, `books`, `templates`, `book_pages`, `page_elements`, `page_versions`, `book_covers`, `cover_versions`, `characters`, `illustrations`, `illustration_collections`, `illustration_styles`, `character_visual_references`, `ai_generations`, `validation_reports`, `qc_profiles`, `qc_finding_states`, `qc_suggestions`, `production_configs`, `production_approvals`, `project_versions`, `project_activities`, `exports`, `research_collections`, `research_records`, `book_plans`, `book_plan_approvals`, `book_continuity`, `writer_drafts`, `publishing_metadata`.
-12. Verify in **Storage** that two **private** buckets exist with `SELECT`, `INSERT`, `UPDATE`, and `DELETE` owner policies using `public.owns_book_storage_path(name)`:
+11. Paste and execute **`supabase/migrations/0010_phase9_publishing_manager.sql`**. This adds:
+    - Phase 8 DB-level `BEFORE` invariant triggers on `public.production_approvals` and `public.exports` preventing inconsistent or unapproved writes even via direct PostgREST requests.
+    - Non-destructive extensions to `public.publishing_metadata` (profiles, structured metadata, reading age, edition, series, ISBN fields, structured keywords/categories, external listing info, `revision_number`).
+    - Owner-scoped RLS tables: `public.publishing_marketplaces` and `public.publishing_ai_suggestions`.
+    - Immutable history tables (SELECT/INSERT own only, NO UPDATE/DELETE policies): `public.publishing_metadata_versions` and `public.publishing_status_history`.
+    - Atomic `SECURITY INVOKER` (`SET search_path = ''`) RPC `public.record_publishing_status_change(...)` locking `public.books` `FOR UPDATE`.
+12. Verify that all **35 tables** exist in **Table Editor** with **RLS enabled**:
+    `profiles`, `projects`, `books`, `templates`, `book_pages`, `page_elements`, `page_versions`, `book_covers`, `cover_versions`, `characters`, `illustrations`, `illustration_collections`, `illustration_styles`, `character_visual_references`, `ai_generations`, `validation_reports`, `qc_profiles`, `qc_finding_states`, `qc_suggestions`, `production_configs`, `production_approvals`, `project_versions`, `project_activities`, `exports`, `research_collections`, `research_records`, `book_plans`, `book_plan_approvals`, `book_continuity`, `writer_drafts`, `publishing_metadata`, `publishing_metadata_versions`, `publishing_marketplaces`, `publishing_status_history`, `publishing_ai_suggestions`.
+13. Verify in **Storage** that two **private** buckets exist with `SELECT`, `INSERT`, `UPDATE`, and `DELETE` owner policies using `public.owns_book_storage_path(name)`:
     - `book-assets` (images up to 15 MB)
     - `book-exports` (PDF/ZIP files up to 100 MB)
 
@@ -115,7 +121,7 @@ Do not run `supabase/seed.sql` in production without replacing `:USER_ID` with a
 
 ## 7. Security Checklist Before Launch
 
-- Confirm RLS is enabled on all 29 tables in `public`.
+- Confirm RLS is enabled on all 35 tables in `public`.
 - Confirm `book-assets` and `book-exports` remain **Private**.
 - Confirm AI keys (`GEMINI_API_KEY`, `AI_IMAGE_API_KEY`) are never exposed to client code or committed to Git.
 - Verify no unused service-role keys are placed in app hosting environment variables.

@@ -348,15 +348,15 @@ export const NAV_MODULES: NavModuleMeta[] = [
     label: 'Publishing Manager',
     group: 'production',
     phase: 9,
-    status: 'planned',
+    status: 'active',
     summary:
-      'Manual KDP launch preparation workspace tracking metadata, keywords, categories, pricing notes, AI disclosures, and release checklists.',
-    tables: ['publishing_metadata', 'books', 'exports'],
+      'Honest manual KDP launch preparation workspace tracking metadata, descriptions, keyword provenance, ISBN checksums, multi-marketplace notes, 15-step checklist, Phase 8 export readiness, and auditable status history.',
+    tables: ['publishing_metadata', 'publishing_metadata_versions', 'publishing_marketplaces', 'publishing_status_history', 'publishing_ai_suggestions'],
     capabilities: [
-      'Structured metadata, BISAC/category notes, and keyword lists',
-      'AI-generated vs human-authored disclosure readiness checklist',
-      'Linked final interior and cover PDF export versions',
-      'Manual user-controlled workflow (no unauthorized scraping or auto-submit)',
+      'Real ISBN-10 / ISBN-13 checksum validation and edition management',
+      'Description readability editor, version history, and human-approved AI proposals',
+      'Keyword & category provenance tracking with limit and repetition alerts',
+      '15-step manual KDP checklist linked to Phase 8 approved interior & cover PDFs',
     ],
   },
   {

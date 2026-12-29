@@ -418,11 +418,15 @@ describe('Phase 8 — Approval gate unit logic', () => {
 // HTTP API Integration Tests (approval gate, history, failure recovery, isolation)
 // =============================================================================
 
-function createMockSupabase(options?: { failStorageUpload?: boolean }) {
+function createMockSupabase(options?: {
+  failStorageUpload?: boolean;
+  rpcBehavior?: 'ok' | 'error' | 'missing' | 'null';
+}) {
   const userA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
   const userB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
   const bookA = '10000000-0000-4000-8000-000000000001';
   const page1 = '20000000-0000-4000-8000-000000000001';
+  let uploadCount = 0;
 
   const state = {
     books: [
@@ -606,6 +610,15 @@ function createMockSupabase(options?: { failStorageUpload?: boolean }) {
       from: (table: string) => query(table),
       rpc: async (name: string, args: Record<string, unknown>) => {
         if (name === 'start_production_export') {
+          if (options?.rpcBehavior === 'missing') {
+            return { data: null, error: { code: 'PGRST202', message: 'Could not find the function public.start_production_export' } };
+          }
+          if (options?.rpcBehavior === 'error') {
+            return { data: null, error: { code: '53300', message: 'Simulated RPC outage' } };
+          }
+          if (options?.rpcBehavior === 'null') {
+            return { data: null, error: null };
+          }
           const book = state.books.find((b) => b.id === args.p_book_id && b.user_id === userId);
           if (!book) return { data: null, error: { code: 'P0002', message: 'Book not found' } };
           const prev = state.exports.filter(
@@ -643,6 +656,7 @@ function createMockSupabase(options?: { failStorageUpload?: boolean }) {
       storage: {
         from: () => ({
           upload: async (objectPath: string) => {
+            uploadCount += 1;
             if (options?.failStorageUpload) {
               return { data: null, error: { message: 'Simulated storage outage' } };
             }
@@ -659,7 +673,7 @@ function createMockSupabase(options?: { failStorageUpload?: boolean }) {
     };
   }
 
-  return { state, userA, userB, bookA, buildClient };
+  return { state, userA, userB, bookA, buildClient, getUploadCount: () => uploadCount };
 }
 
 async function withServer(
@@ -886,6 +900,158 @@ describe('Phase 8 — Express API Approval Gate, Exports, Isolation & Recovery',
         { headers: authA },
       );
       assert.equal(dlFail.status, 409);
+    });
+  });
+
+  it('rejects unapproved per-export overrides on final exports and recomputes fingerprint for proof overrides', async () => {
+    const mock = createMockSupabase();
+    await withServer(mock, async (base) => {
+      const authA = { Authorization: 'Bearer token-a', 'Content-Type': 'application/json' };
+
+      // Capture baseline saved config & fingerprint
+      const ov1 = (await (
+        await fetch(`${base}/api/books/${mock.bookA}/production/overview`, { headers: authA })
+      ).json()) as {
+        config: { reading_direction: string; page_count_override: number | null };
+        sourceFingerprint: string;
+      };
+      assert.equal(ov1.config.reading_direction, 'ltr');
+
+      // Seed fresh clean QC + approve baseline
+      mock.state.validation_reports.push({
+        id: '44444444-4444-4444-8444-444444444444',
+        book_id: mock.bookA,
+        user_id: mock.userA,
+        run_number: 1,
+        readiness_status: 'ready',
+        error_count: 0,
+        warning_count: 0,
+        blocking_reasons: [],
+        created_at: '2026-12-28T12:00:00.000Z',
+      });
+      const appRes = await fetch(`${base}/api/books/${mock.bookA}/production/approve`, {
+        method: 'POST',
+        headers: authA,
+        body: JSON.stringify({
+          acknowledged_human_review: true,
+          acknowledged_kdp_previewer: true,
+        }),
+      });
+      assert.equal(appRes.status, 201);
+
+      const uploadsBefore = mock.getUploadCount();
+
+      // Final export with differing reading_direction MUST be rejected without upload
+      const badFinalDir = await fetch(`${base}/api/books/${mock.bookA}/exports`, {
+        method: 'POST',
+        headers: authA,
+        body: JSON.stringify({
+          export_type: 'interior_pdf',
+          mode: 'final',
+          reading_direction: 'rtl',
+        }),
+      });
+      assert.equal(badFinalDir.status, 422);
+      const badFinalDirBody = (await badFinalDir.json()) as { error: string };
+      assert.equal(badFinalDirBody.error, 'unapproved_export_override');
+      assert.equal(mock.getUploadCount(), uploadsBefore);
+
+      // Final export with differing page_count_override MUST be rejected without upload
+      const badFinalPages = await fetch(`${base}/api/books/${mock.bookA}/exports`, {
+        method: 'POST',
+        headers: authA,
+        body: JSON.stringify({
+          export_type: 'interior_pdf',
+          mode: 'final',
+          page_count_override: 120,
+        }),
+      });
+      assert.equal(badFinalPages.status, 422);
+      const badFinalPagesBody = (await badFinalPages.json()) as { error: string };
+      assert.equal(badFinalPagesBody.error, 'unapproved_export_override');
+      assert.equal(mock.getUploadCount(), uploadsBefore);
+
+      // Proof export with temporary override MUST record the overridden config and recomputed fingerprint
+      const proofOverride = await fetch(`${base}/api/books/${mock.bookA}/exports`, {
+        method: 'POST',
+        headers: authA,
+        body: JSON.stringify({
+          export_type: 'interior_pdf',
+          mode: 'proof',
+          reading_direction: 'rtl',
+          page_count_override: 100,
+        }),
+      });
+      assert.equal(proofOverride.status, 201);
+      const proofBody = (await proofOverride.json()) as {
+        exportRecord: {
+          production_config: { reading_direction: string; page_count_override: number | null };
+          source_fingerprint: string;
+          is_final: boolean;
+        };
+      };
+      assert.equal(proofBody.exportRecord.is_final, false);
+      assert.equal(proofBody.exportRecord.production_config.reading_direction, 'rtl');
+      assert.equal(proofBody.exportRecord.production_config.page_count_override, 100);
+      assert.notEqual(proofBody.exportRecord.source_fingerprint, ov1.sourceFingerprint);
+
+      // Final export with matching saved config (no overrides) still succeeds cleanly
+      const finalOk = await fetch(`${base}/api/books/${mock.bookA}/exports`, {
+        method: 'POST',
+        headers: authA,
+        body: JSON.stringify({ export_type: 'interior_pdf', mode: 'final' }),
+      });
+      assert.equal(finalOk.status, 201);
+      const finalBody = (await finalOk.json()) as {
+        exportRecord: {
+          production_config: { reading_direction: string; page_count_override: number | null };
+          source_fingerprint: string;
+          is_final: boolean;
+        };
+      };
+      assert.equal(finalBody.exportRecord.is_final, true);
+      assert.equal(finalBody.exportRecord.production_config.reading_direction, 'ltr');
+      assert.equal(finalBody.exportRecord.source_fingerprint, ov1.sourceFingerprint);
+    });
+  });
+
+  it('fails closed without generating or uploading PDFs when start_production_export RPC errors, is missing, or returns null', async () => {
+    for (const behavior of ['error', 'missing', 'null'] as const) {
+      const mock = createMockSupabase({ rpcBehavior: behavior });
+      await withServer(mock, async (base) => {
+        const authA = { Authorization: 'Bearer token-a', 'Content-Type': 'application/json' };
+        const res = await fetch(`${base}/api/books/${mock.bookA}/exports`, {
+          method: 'POST',
+          headers: authA,
+          body: JSON.stringify({ export_type: 'interior_pdf', mode: 'proof' }),
+        });
+        assert.equal(res.status, 503, `Expected 503 for rpcBehavior=${behavior}`);
+        const body = (await res.json()) as { error: string };
+        assert.equal(body.error, 'export_reservation_failed');
+        assert.equal(mock.getUploadCount(), 0, `Expected zero uploads for rpcBehavior=${behavior}`);
+        assert.equal(mock.state.exports.length, 0, `Expected zero export rows for rpcBehavior=${behavior}`);
+      });
+    }
+  });
+
+  it('assigns unique sequential version numbers across concurrent export reservations', async () => {
+    const mock = createMockSupabase();
+    await withServer(mock, async (base) => {
+      const authA = { Authorization: 'Bearer token-a', 'Content-Type': 'application/json' };
+      const results = await Promise.all(
+        [1, 2, 3, 4].map(() =>
+          fetch(`${base}/api/books/${mock.bookA}/exports`, {
+            method: 'POST',
+            headers: authA,
+            body: JSON.stringify({ export_type: 'interior_pdf', mode: 'proof' }),
+          }).then(async (r) => ({ status: r.status, body: (await r.json()) as { exportRecord?: { version_number: number } } })),
+        ),
+      );
+      assert.ok(results.every((r) => r.status === 201));
+      const versions = results
+        .map((r) => r.body.exportRecord?.version_number ?? -1)
+        .sort((a, b) => a - b);
+      assert.deepEqual(versions, [1, 2, 3, 4]);
     });
   });
 });

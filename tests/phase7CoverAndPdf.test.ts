@@ -435,6 +435,39 @@ function createMockSupabase(initialOwnerMap: Record<string, string>) {
           then: (resolve: (v: unknown) => void) => resolve({ data: rec, error: null }),
         };
       },
+      update(payload: Record<string, unknown>) {
+        const updateFilters: Array<{ op: 'eq'; col: string; val: unknown }> = [];
+        const ub: Record<string, unknown> = {
+          eq(col: string, val: unknown) {
+            updateFilters.push({ op: 'eq', col, val });
+            return ub;
+          },
+          select() {
+            return ub;
+          },
+          async single() {
+            const matched = getRows().filter(
+              (r) =>
+                filters.every((f) =>
+                  f.op === 'eq' ? r[f.col] === f.val : Array.isArray(f.val) && f.val.includes(r[f.col]),
+                ) && updateFilters.every((f) => r[f.col] === f.val),
+            );
+            if (matched[0]) Object.assign(matched[0], payload);
+            return { data: matched[0] ?? null, error: matched[0] ? null : { message: 'Not found' } };
+          },
+          then(resolve: (v: unknown) => void) {
+            const matched = getRows().filter(
+              (r) =>
+                filters.every((f) =>
+                  f.op === 'eq' ? r[f.col] === f.val : Array.isArray(f.val) && f.val.includes(r[f.col]),
+                ) && updateFilters.every((f) => r[f.col] === f.val),
+            );
+            matched.forEach((r) => Object.assign(r, payload));
+            resolve({ data: matched, error: null });
+          },
+        };
+        return ub;
+      },
       delete() {
         return {
           eq(col: string, val: unknown) {
@@ -590,6 +623,42 @@ function createMockSupabase(initialOwnerMap: Record<string, string>) {
               data: { cover: restoredCover, recovery_version: recovery, restored_version: restoredVer },
               error: null,
             };
+          }
+          if (name === 'start_production_export') {
+            const bookId = String(args.p_book_id);
+            const book = books.get(bookId);
+            if (!book || book.user_id !== uid) {
+              return { data: null, error: { code: 'P0002', message: 'Book not found' } };
+            }
+            const prev = exportsRows.filter(
+              (e) =>
+                e.book_id === bookId &&
+                e.user_id === uid &&
+                e.export_type === args.p_export_type,
+            );
+            const nextVer = prev.reduce((m, e) => Math.max(m, Number(e.version_number ?? 0)), 0) + 1;
+            const row: Record<string, unknown> = {
+              id: `00000000-0000-4000-8000-${String(exportsRows.length + 501).padStart(12, '0')}`,
+              book_id: bookId,
+              user_id: uid,
+              export_type: args.p_export_type,
+              version_number: nextVer,
+              file_name: '',
+              storage_path: `${uid}/${bookId}/exports/${args.p_export_type}-v${nextVer}.pdf`,
+              trim_size: args.p_trim_size,
+              status: 'generating',
+              production_config: args.p_production_config,
+              source_fingerprint: args.p_source_fingerprint,
+              source_refs: args.p_source_refs,
+              qc_report_id: args.p_qc_report_id,
+              approval_id: args.p_approval_id,
+              is_final: Boolean(args.p_is_final),
+              ruleset_version: args.p_ruleset_version,
+              created_from_revision: args.p_created_from_revision,
+              created_at: new Date().toISOString(),
+            };
+            exportsRows.push(row);
+            return { data: row, error: null };
           }
           return { data: null, error: { message: `Unknown RPC ${name}` } };
         },

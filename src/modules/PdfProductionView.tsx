@@ -418,13 +418,19 @@ export function PdfProductionView() {
       if (isCloud && accessToken) {
         const res = await generateCloudPdfExport(
           activeBook.id,
-          {
-            export_type: exportType,
-            mode: exportMode,
-            include_proof_guides: exportMode === 'final' ? false : includeProofGuides,
-            page_count_override: effectiveConfig.page_count_override ?? null,
-            reading_direction: effectiveConfig.reading_direction,
-          },
+          exportMode === 'final'
+            ? {
+                export_type: exportType,
+                mode: 'final',
+                include_proof_guides: false,
+              }
+            : {
+                export_type: exportType,
+                mode: 'proof',
+                include_proof_guides: includeProofGuides,
+                page_count_override: effectiveConfig.page_count_override ?? null,
+                reading_direction: effectiveConfig.reading_direction,
+              },
           accessToken,
         );
         setExportsList((prev) => [res.exportRecord, ...prev]);
