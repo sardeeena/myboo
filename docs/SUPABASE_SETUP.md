@@ -58,9 +58,16 @@ MyBoo Book Studio uses **Supabase** exclusively for PostgreSQL persistence, user
     - Owner-scoped RLS tables: `public.publishing_marketplaces` and `public.publishing_ai_suggestions`.
     - Immutable history tables (SELECT/INSERT own only, NO UPDATE/DELETE policies): `public.publishing_metadata_versions` and `public.publishing_status_history`.
     - Atomic `SECURITY INVOKER` (`SET search_path = ''`) RPC `public.record_publishing_status_change(...)` locking `public.books` `FOR UPDATE`.
-12. Verify that all **35 tables** exist in **Table Editor** with **RLS enabled**:
+12. Paste and execute **`supabase/migrations/0011_phase9_database_hardening.sql`**. This is the sequential hardening & correction migration after `0010` (do NOT modify `0001`–`0009`; do NOT apply directly to production without staging review):
+    - **Legacy status compatibility:** Drops any existing `publishing_status` CHECK constraint, aborts loudly (`SQLSTATE 22023`) listing distinct unknown/NULL values if unexpected statuses exist, explicitly migrates known legacy `'not_submitted'` rows to `'draft'`, updates the column default to `'draft'`, preserves all other metadata (and retains pre-existing `'ready'` rows without auto-elevating them to `'ready_for_upload'`), and re-applies `publishing_metadata_status_check`.
+      - *If `0010` has not yet been applied on an existing populated database containing `'not_submitted'` rows*, `0010`'s CHECK constraint will reject those rows before `0011` runs. Run the read-only inspection query below in staging first, normalize only known `'not_submitted'` rows to `'draft'` (preserving unknown rows for manual review), then run `0010` followed immediately by `0011`.
+    - **Direct-write restrictions:** Drops `pub_status_history_insert_own`, revokes `INSERT`/`UPDATE`/`DELETE` on `public.publishing_status_history` from `PUBLIC`, `anon`, and `authenticated`, and adds an append-only `BEFORE UPDATE OR DELETE` trigger. Replaces `publishing_metadata_all_own` with explicit per-command policies, revokes table-level `INSERT`/`UPDATE` on `public.publishing_metadata`, and grants column-level `INSERT`/`UPDATE` **excluding `publishing_status`, `published_at`** (and excluding `book_id`/`user_id` on `UPDATE`).
+    - **Hardened `record_publishing_status_change` RPC:** Narrowly scoped `SECURITY DEFINER` (`SET search_path = ''`, strict `auth.uid()` check, `FOR UPDATE` book ownership lock, zero dynamic SQL, fixed schema-qualified references, `EXECUTE` granted only to `authenticated`) that validates export ownership on all transitions and independently verifies `ready_for_upload` readiness from authoritative database rows (never trusting client booleans).
+    - **Hardened Phase 8 invariant triggers:** Fixes SQL NULL three-valued logic bugs (`IS DISTINCT FROM` + explicit `IS NULL` and status whitelist checks) in `enforce_production_approval_invariants()` and `enforce_final_export_approval_invariants()`.
+    - *Fresh-database caveat discovered in local PGlite testing:* Historical migration `0006_phase6_page_designer.sql:59` declares a composite FK referencing `public.illustrations (id, book_id, user_id)` without a matching `UNIQUE (id, book_id, user_id)` constraint in `0001`–`0005`. On a brand-new database, add that unique constraint before executing `0006` (or verify it exists in staging).
+13. Verify that all **35 tables** exist in **Table Editor** with **RLS enabled**:
     `profiles`, `projects`, `books`, `templates`, `book_pages`, `page_elements`, `page_versions`, `book_covers`, `cover_versions`, `characters`, `illustrations`, `illustration_collections`, `illustration_styles`, `character_visual_references`, `ai_generations`, `validation_reports`, `qc_profiles`, `qc_finding_states`, `qc_suggestions`, `production_configs`, `production_approvals`, `project_versions`, `project_activities`, `exports`, `research_collections`, `research_records`, `book_plans`, `book_plan_approvals`, `book_continuity`, `writer_drafts`, `publishing_metadata`, `publishing_metadata_versions`, `publishing_marketplaces`, `publishing_status_history`, `publishing_ai_suggestions`.
-13. Verify in **Storage** that two **private** buckets exist with `SELECT`, `INSERT`, `UPDATE`, and `DELETE` owner policies using `public.owns_book_storage_path(name)`:
+14. Verify in **Storage** that two **private** buckets exist with `SELECT`, `INSERT`, `UPDATE`, and `DELETE` owner policies using `public.owns_book_storage_path(name)`:
     - `book-assets` (images up to 15 MB)
     - `book-exports` (PDF/ZIP files up to 100 MB)
 
@@ -114,6 +121,50 @@ Open **Settings** inside MyBoo Book Studio:
 - Create an account or sign in using the Authentication panel.
 - Create a book project and verify it appears inside `public.books` in Supabase.
 - In staging, test uploading a PNG in Illustration Lab, confirm the object lands under `{user_id}/{book_id}/illustrations/...` in private `book-assets`, verify a signed URL loads, and verify a second user cannot read or delete it.
+
+### Phase 9 Database Hardening Staging Verification SQL
+
+Run these read-only / transactional checks against a **staging** Supabase database after applying `0011`:
+
+```sql
+-- 1. Pre-check legacy publishing_status values (run BEFORE 0010/0011 on populated DBs)
+select coalesce(publishing_status, 'NULL') as status, count(*)
+from public.publishing_metadata
+group by 1
+order by 1;
+
+-- 2. Confirm default is 'draft' and constraint is active
+select column_default, is_nullable
+from information_schema.columns
+where table_schema = 'public' and table_name = 'publishing_metadata' and column_name = 'publishing_status';
+
+-- 3. Confirm authenticated cannot directly write status columns or history
+select privilege_type, column_name
+from information_schema.column_privileges
+where grantee = 'authenticated' and table_schema = 'public'
+  and table_name = 'publishing_metadata'
+  and column_name in ('publishing_status', 'published_at');
+-- Expected: 0 rows
+
+select privilege_type
+from information_schema.role_table_grants
+where grantee = 'authenticated' and table_schema = 'public'
+  and table_name = 'publishing_status_history';
+-- Expected: SELECT only
+
+-- 4. Confirm SECURITY DEFINER RPC configuration & execute privileges
+select p.proname, p.prosecdef, p.proconfig
+from pg_proc p
+join pg_namespace n on n.oid = p.pronamespace
+where n.nspname = 'public' and p.proname = 'record_publishing_status_change';
+-- Expected: prosecdef = true, proconfig = {search_path=""}
+
+select has_function_privilege('anon', 'public.record_publishing_status_change(uuid,text,text,text,text,integer,uuid,uuid,text,text)', 'execute') as anon_can_exec,
+       has_function_privilege('authenticated', 'public.record_publishing_status_change(uuid,text,text,text,text,integer,uuid,uuid,text,text)', 'execute') as auth_can_exec;
+-- Expected: anon_can_exec = false, auth_can_exec = true
+```
+
+Also verify multi-connection concurrency in staging by firing two simultaneous `record_publishing_status_change` RPC calls for the same book from two authenticated sessions and confirming both serialize cleanly via `FOR UPDATE`, leaving exactly 2 ordered rows in `publishing_status_history`.
 
 ## 6. Optional Sample Data
 

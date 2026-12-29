@@ -12542,11 +12542,27 @@ function createApiApp(deps = {}) {
       ai_disclosure_notes: fields.ai_disclosure_notes ?? current.ai_disclosure_notes,
       external_book_url: fields.external_book_url ?? current.external_book_url,
       external_identifier: fields.external_identifier ?? current.external_identifier,
-      publishing_status: current.publishing_status,
       checklist: current.checklist,
       revision_number: current.revision_number + 1
     };
-    const { data: saved, error: saveErr } = await client.from("publishing_metadata").upsert(nextRow, { onConflict: "book_id" }).select("*").single();
+    const { book_id: _bId, user_id: _uId, ...mutableFields } = nextRow;
+    let saved = null;
+    let saveErr = null;
+    if (existing) {
+      const upd = await client.from("publishing_metadata").update(mutableFields).eq("book_id", idParsed.data).eq("user_id", req.user.id).select("*").single();
+      saved = upd.data ?? null;
+      saveErr = upd.error;
+    } else {
+      const ins = await client.from("publishing_metadata").insert(nextRow).select("*").single();
+      if (ins.error?.code === "23505") {
+        const upd = await client.from("publishing_metadata").update(mutableFields).eq("book_id", idParsed.data).eq("user_id", req.user.id).select("*").single();
+        saved = upd.data ?? null;
+        saveErr = upd.error;
+      } else {
+        saved = ins.data ?? null;
+        saveErr = ins.error;
+      }
+    }
     if (saveErr || !saved) {
       res.status(500).json({ error: "save_failed", message: "Could not save publishing metadata." });
       return;
@@ -12651,11 +12667,27 @@ function createApiApp(deps = {}) {
         ai_disclosure_notes: snap.ai_disclosure_notes ?? "",
         external_book_url: snap.external_book_url ?? "",
         external_identifier: snap.external_identifier ?? "",
-        publishing_status: existing?.publishing_status ?? "draft",
         checklist: existing?.checklist ?? normalizeChecklist([]),
         revision_number: nextRev
       };
-      const { data: saved, error: saveErr } = await client.from("publishing_metadata").upsert(restoredRow, { onConflict: "book_id" }).select("*").single();
+      const { book_id: _bId, user_id: _uId, ...mutableRestoreFields } = restoredRow;
+      let saved = null;
+      let saveErr = null;
+      if (existing) {
+        const upd = await client.from("publishing_metadata").update(mutableRestoreFields).eq("book_id", idParsed.data).eq("user_id", req.user.id).select("*").single();
+        saved = upd.data ?? null;
+        saveErr = upd.error;
+      } else {
+        const ins = await client.from("publishing_metadata").insert(restoredRow).select("*").single();
+        if (ins.error?.code === "23505") {
+          const upd = await client.from("publishing_metadata").update(mutableRestoreFields).eq("book_id", idParsed.data).eq("user_id", req.user.id).select("*").single();
+          saved = upd.data ?? null;
+          saveErr = upd.error;
+        } else {
+          saved = ins.data ?? null;
+          saveErr = ins.error;
+        }
+      }
       if (saveErr || !saved) {
         res.status(500).json({ error: "restore_failed", message: "Could not restore metadata version." });
         return;
@@ -12706,14 +12738,27 @@ function createApiApp(deps = {}) {
         completed_at: upd.state === "completed" ? item.completed_at ?? nowIso : null
       };
     });
-    const { data: saved, error } = await client.from("publishing_metadata").upsert(
-      {
+    let saved = null;
+    let error = null;
+    if (existing) {
+      const upd = await client.from("publishing_metadata").update({ checklist: nextChecklist }).eq("book_id", idParsed.data).eq("user_id", req.user.id).select("checklist").single();
+      saved = upd.data ?? null;
+      error = upd.error;
+    } else {
+      const ins = await client.from("publishing_metadata").insert({
         book_id: idParsed.data,
         user_id: req.user.id,
         checklist: nextChecklist
-      },
-      { onConflict: "book_id" }
-    ).select("checklist").single();
+      }).select("checklist").single();
+      if (ins.error?.code === "23505") {
+        const upd = await client.from("publishing_metadata").update({ checklist: nextChecklist }).eq("book_id", idParsed.data).eq("user_id", req.user.id).select("checklist").single();
+        saved = upd.data ?? null;
+        error = upd.error;
+      } else {
+        saved = ins.data ?? null;
+        error = ins.error;
+      }
+    }
     if (error || !saved) {
       res.status(500).json({ error: "save_failed", message: "Could not update publishing checklist." });
       return;
@@ -12861,9 +12906,12 @@ function createApiApp(deps = {}) {
       p_external_identifier: parsed.data.external_identifier || metadata.external_identifier
     });
     if (rpcErr || !rpcRow) {
-      res.status(503).json({
-        error: "status_update_failed",
-        message: rpcErr?.message ?? "Could not record publishing status transition. Ensure migration 0010 is applied."
+      const code = rpcErr?.code;
+      const status = code === "22023" ? 409 : code === "42501" ? 403 : code === "P0002" ? 404 : 503;
+      const errorKey = code === "22023" ? "readiness_blocked" : code === "42501" ? "forbidden" : code === "P0002" ? "not_found" : "status_update_failed";
+      res.status(status).json({
+        error: errorKey,
+        message: rpcErr?.message ?? "Could not record publishing status transition. Ensure migrations 0010 and 0011 are applied."
       });
       return;
     }
@@ -12989,19 +13037,37 @@ function createApiApp(deps = {}) {
       if (parsed.data.decision === "approved" && parsed.data.apply_to_description === true && typeof proposal.suggestedDescription === "string" && proposal.suggestedDescription.trim().length > 0) {
         const { data: metaExisting } = await client.from("publishing_metadata").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
         const nextRev = metaExisting && typeof metaExisting.revision_number === "number" ? metaExisting.revision_number + 1 : 1;
-        const merged = {
-          ...metaExisting ?? {},
-          book_id: idParsed.data,
-          user_id: req.user.id,
+        const mutableDescPayload = {
           description: proposal.suggestedDescription.trim(),
           revision_number: nextRev
         };
-        await client.from("publishing_metadata").upsert(merged, { onConflict: "book_id" });
+        const safePayload = {
+          book_id: idParsed.data,
+          user_id: req.user.id,
+          ...mutableDescPayload
+        };
+        let descErr = null;
+        if (metaExisting) {
+          const upd = await client.from("publishing_metadata").update(mutableDescPayload).eq("book_id", idParsed.data).eq("user_id", req.user.id);
+          descErr = upd.error;
+        } else {
+          const ins = await client.from("publishing_metadata").insert(safePayload);
+          if (ins.error?.code === "23505") {
+            const upd = await client.from("publishing_metadata").update(mutableDescPayload).eq("book_id", idParsed.data).eq("user_id", req.user.id);
+            descErr = upd.error;
+          } else {
+            descErr = ins.error;
+          }
+        }
+        if (descErr) {
+          res.status(500).json({ error: "apply_failed", message: "Suggestion approved, but description could not be updated." });
+          return;
+        }
         await appendMetadataVersion(
           client,
           idParsed.data,
           req.user.id,
-          merged,
+          { ...metaExisting ?? {}, ...safePayload },
           "Applied human-approved AI description suggestion",
           "ai_approved"
         );
