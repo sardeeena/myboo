@@ -42,9 +42,14 @@ MyBoo Book Studio uses **Supabase** exclusively for PostgreSQL persistence, user
    - Immutable `public.cover_versions` (SELECT/INSERT own only, no UPDATE/DELETE policy) with composite owner FKs.
    - Extended `public.exports` columns (`file_name`, `checksum_sha256`, `ruleset_version`, `validation_report`, `error_message`, `created_from_revision`) and updated status constraint.
    - Three `SECURITY INVOKER` (`SET search_path = ''`) RPCs: `save_book_cover` (raises SQLSTATE `40001` on conflict), `create_cover_version`, and `restore_cover_version` (creates `auto_recovery` snapshot before restoring + activity log).
-9. Verify that all **26 tables** exist in **Table Editor** with **RLS enabled**:
-   `profiles`, `projects`, `books`, `templates`, `book_pages`, `page_elements`, `page_versions`, `book_covers`, `cover_versions`, `characters`, `illustrations`, `illustration_collections`, `illustration_styles`, `character_visual_references`, `ai_generations`, `validation_reports`, `project_versions`, `project_activities`, `exports`, `research_collections`, `research_records`, `book_plans`, `book_plan_approvals`, `book_continuity`, `writer_drafts`, `publishing_metadata`.
-10. Verify in **Storage** that two **private** buckets exist with `SELECT`, `INSERT`, `UPDATE`, and `DELETE` owner policies using `public.owns_book_storage_path(name)`:
+9. Paste and execute **`supabase/migrations/0008_phase7_qc_and_cover_concurrency.sql`**. This adds:
+   - Concurrency-safe replacement for `public.create_cover_version(...)` using `FOR UPDATE` row-level locking on `public.book_covers` plus bounded retry on `unique_violation`.
+   - Non-destructive extensions to immutable `public.validation_reports` (`run_number`, `profile_id`, `profile_config`, `readiness_status`, `blocking_reasons`, `info_count`, `summary`, `ruleset_version`, `source_snapshot_meta`) while keeping SELECT/INSERT-only RLS.
+   - Owner-scoped RLS tables: `public.qc_profiles`, `public.qc_finding_states`, and `public.qc_suggestions`.
+   - Atomic `SECURITY INVOKER` (`SET search_path = ''`) RPC `public.record_validation_report(uuid, jsonb)` locking `public.books` `FOR UPDATE` to assign sequential `run_number` values.
+10. Verify that all **29 tables** exist in **Table Editor** with **RLS enabled**:
+   `profiles`, `projects`, `books`, `templates`, `book_pages`, `page_elements`, `page_versions`, `book_covers`, `cover_versions`, `characters`, `illustrations`, `illustration_collections`, `illustration_styles`, `character_visual_references`, `ai_generations`, `validation_reports`, `qc_profiles`, `qc_finding_states`, `qc_suggestions`, `project_versions`, `project_activities`, `exports`, `research_collections`, `research_records`, `book_plans`, `book_plan_approvals`, `book_continuity`, `writer_drafts`, `publishing_metadata`.
+11. Verify in **Storage** that two **private** buckets exist with `SELECT`, `INSERT`, `UPDATE`, and `DELETE` owner policies using `public.owns_book_storage_path(name)`:
    - `book-assets` (images up to 15 MB)
    - `book-exports` (PDF/ZIP files up to 100 MB)
 
@@ -105,7 +110,7 @@ Do not run `supabase/seed.sql` in production without replacing `:USER_ID` with a
 
 ## 7. Security Checklist Before Launch
 
-- Confirm RLS is enabled on all 26 tables in `public`.
+- Confirm RLS is enabled on all 29 tables in `public`.
 - Confirm `book-assets` and `book-exports` remain **Private**.
 - Confirm AI keys (`GEMINI_API_KEY`, `AI_IMAGE_API_KEY`) are never exposed to client code or committed to Git.
 - Verify no unused service-role keys are placed in app hosting environment variables.

@@ -28,6 +28,11 @@ import {
   pageVersionCreateSchema,
   pdfExportRequestSchema,
   planApprovalActionSchema,
+  qcFindingActionSchema,
+  qcProfileConfigSchema,
+  qcRunRequestSchema,
+  qcSuggestRequestSchema,
+  qcSuggestionReviewSchema,
   researchCollectionCreateSchema,
   researchRecordCreateSchema,
   researchRecordUpdateSchema,
@@ -40,12 +45,14 @@ import {
 } from './validation.ts';
 import {
   createConfiguredImageProvider,
+  createConfiguredQcAdvisor,
   createConfiguredTextProvider,
   getImageProviderDescriptor,
   getTextProviderDescriptor,
   ImageProviderError,
   WriterProviderError,
   type ImageProviderAdapter,
+  type QcAdvisorAdapter,
   type TextProviderAdapter,
 } from './providers.ts';
 import {
@@ -94,12 +101,30 @@ import {
   type CoverElement,
 } from '../shared/coverSchemas.ts';
 import {
+  BUILT_IN_QC_PROFILES,
+  resolveQcProfile,
+  type QcFindingStateRecord,
+  type QcProfileConfig,
+} from '../shared/qcSchemas.ts';
+import {
+  evaluateBookQuality,
+  type QcCharacterInput,
+  type QcCoverInput,
+  type QcIllustrationInput,
+  type QcPageInput,
+  type QcPlanInput,
+  type QcResearchInput,
+  type QcVisualRefInput,
+  type QcWriterDraftInput,
+} from '../shared/qcEngine.ts';
+import {
   generateCoverPdf,
   generateInteriorPdf,
   type BookForPdf,
   type PageForPdf,
   type PdfImageAssetInput,
 } from './pdfEngine.ts';
+import { findUnsupportedGlyphs, PdfUnsupportedTextError } from './pdfUnicode.ts';
 
 export { evaluatePlanApprovalGate, hasSignificantPlanChanges };
 
@@ -130,6 +155,7 @@ export interface ApiAppDeps {
   createClient?: (accessToken: string) => any;
   textProviderFactory?: () => TextProviderAdapter;
   imageProviderFactory?: () => ImageProviderAdapter;
+  qcAdvisorFactory?: () => QcAdvisorAdapter;
   aiRateLimitMax?: number;
   imageRateLimitMax?: number;
   supabaseConfigured?: boolean;
@@ -147,6 +173,7 @@ export function createApiApp(deps: ApiAppDeps = {}): express.Express {
   const getClient = deps.createClient ?? createUserSupabaseClient;
   const getTextProvider = deps.textProviderFactory ?? createConfiguredTextProvider;
   const getImageProvider = deps.imageProviderFactory ?? createConfiguredImageProvider;
+  const getQcAdvisor = deps.qcAdvisorFactory ?? createConfiguredQcAdvisor;
 
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
@@ -4445,7 +4472,7 @@ export function createApiApp(deps: ApiAppDeps = {}): express.Express {
         .eq('user_id', req.user!.id)
         .maybeSingle(),
       client
-        .from('pages')
+        .from('book_pages')
         .select('id', { count: 'exact', head: true })
         .eq('book_id', idParsed.data)
         .eq('user_id', req.user!.id),
@@ -4801,7 +4828,7 @@ export function createApiApp(deps: ApiAppDeps = {}): express.Express {
 
       if (export_type === 'interior_pdf') {
         const { data: pages } = await client
-          .from('pages')
+          .from('book_pages')
           .select('*')
           .eq('book_id', idParsed.data)
           .eq('user_id', req.user!.id)
@@ -4945,6 +4972,14 @@ export function createApiApp(deps: ApiAppDeps = {}): express.Express {
         warnings: result.warnings,
       });
     } catch (err) {
+      if (err instanceof PdfUnsupportedTextError) {
+        res.status(422).json({
+          error: 'unsupported_glyphs',
+          message: err.message,
+          glyphs: err.glyphs,
+        });
+        return;
+      }
       res.status(500).json({
         error: 'pdf_generation_failed',
         message: err instanceof Error ? err.message : 'PDF generation failed.',
@@ -5102,12 +5137,534 @@ export function createApiApp(deps: ApiAppDeps = {}): express.Express {
       );
       res.status(200).send(Buffer.from(result.pdfBytes));
     } catch (err) {
+      if (err instanceof PdfUnsupportedTextError) {
+        res.status(422).json({
+          error: 'unsupported_glyphs',
+          message: err.message,
+          glyphs: err.glyphs,
+        });
+        return;
+      }
       res.status(500).json({
         error: 'pdf_generation_failed',
         message: err instanceof Error ? err.message : 'PDF generation failed.',
       });
     }
   });
+
+  // ===========================================================================
+  // Phase 7 — Quality Control (Dashboard, Profiles, Immutable History, AI Review)
+  // ===========================================================================
+
+  const fingerprintParamSchema = z.string().trim().min(3).max(240);
+
+  function parseProfileRow(row: { profile_id?: string; profile_name?: string; config?: Record<string, unknown> } | null | undefined): QcProfileConfig {
+    if (!row) return { ...BUILT_IN_QC_PROFILES.kdp_print_strict };
+    const candidate = {
+      ...resolveQcProfile(row.profile_id),
+      ...(row.config ?? {}),
+      ...(row.profile_id ? { profile_id: row.profile_id } : {}),
+      ...(row.profile_name ? { profile_name: row.profile_name } : {}),
+    };
+    const parsed = qcProfileConfigSchema.safeParse(candidate);
+    return parsed.success ? parsed.data : resolveQcProfile(row.profile_id);
+  }
+
+  app.get('/api/books/:id/qc/overview', auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+
+    const { data: book, error: bookErr } = await client
+      .from('books')
+      .select('id, title')
+      .eq('id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+    if (bookErr || !book) {
+      res.status(404).json({ error: 'not_found', message: 'Book not found.' });
+      return;
+    }
+
+    const [{ data: profileRow }, { data: reports }, { data: states }, { data: suggestions }] =
+      await Promise.all([
+        client
+          .from('qc_profiles')
+          .select('*')
+          .eq('book_id', idParsed.data)
+          .eq('user_id', req.user!.id)
+          .maybeSingle(),
+        client
+          .from('validation_reports')
+          .select('*')
+          .eq('book_id', idParsed.data)
+          .eq('user_id', req.user!.id)
+          .order('created_at', { ascending: false })
+          .limit(30),
+        client
+          .from('qc_finding_states')
+          .select('*')
+          .eq('book_id', idParsed.data)
+          .eq('user_id', req.user!.id),
+        client
+          .from('qc_suggestions')
+          .select('*')
+          .eq('book_id', idParsed.data)
+          .eq('user_id', req.user!.id)
+          .order('created_at', { ascending: false })
+          .limit(60),
+      ]);
+
+    const advisor = getQcAdvisor();
+    res.json({
+      profile: parseProfileRow(profileRow),
+      builtInProfiles: Object.values(BUILT_IN_QC_PROFILES),
+      latestReport: Array.isArray(reports) && reports.length > 0 ? reports[0] : null,
+      history: Array.isArray(reports) ? reports : [],
+      findingStates: Array.isArray(states) ? states : [],
+      suggestions: Array.isArray(suggestions) ? suggestions : [],
+      aiAdvisor: {
+        provider: advisor.name,
+        model: advisor.model,
+        configured: advisor.isConfigured(),
+      },
+    });
+  });
+
+  app.put('/api/books/:id/qc/profile', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const parsed = qcProfileConfigSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+
+    const { data: book } = await client
+      .from('books')
+      .select('id')
+      .eq('id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+    if (!book) {
+      res.status(404).json({ error: 'not_found', message: 'Book not found.' });
+      return;
+    }
+
+    const { data: saved, error } = await client
+      .from('qc_profiles')
+      .upsert(
+        {
+          book_id: idParsed.data,
+          user_id: req.user!.id,
+          profile_id: parsed.data.profile_id,
+          profile_name: parsed.data.profile_name,
+          config: parsed.data,
+        },
+        { onConflict: 'book_id' },
+      )
+      .select('*')
+      .single();
+
+    if (error || !saved) {
+      res.status(500).json({ error: 'save_failed', message: 'Could not save QC profile.' });
+      return;
+    }
+
+    res.json({ profile: parseProfileRow(saved) });
+  });
+
+  app.post('/api/books/:id/qc/run', writeLimiter, auth, async (req: AuthenticatedRequest, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: 'invalid_id' });
+      return;
+    }
+    const bodyParsed = qcRunRequestSchema.safeParse(req.body ?? {});
+    if (!bodyParsed.success) {
+      res.status(400).json({ error: 'validation_failed', issues: bodyParsed.error.flatten().fieldErrors });
+      return;
+    }
+    const client = getClient(req.accessToken!);
+    if (!client) {
+      res.status(503).json({ error: 'supabase_not_configured' });
+      return;
+    }
+
+    const { data: book, error: bookErr } = await client
+      .from('books')
+      .select('*')
+      .eq('id', idParsed.data)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+    if (bookErr || !book) {
+      res.status(404).json({ error: 'not_found', message: 'Book not found.' });
+      return;
+    }
+
+    const [
+      { data: profileRow },
+      { data: findingStates },
+      { data: researchRows },
+      { data: planRow },
+      { data: continuityRow },
+      { data: visualRefRows },
+      { data: draftRows },
+      { data: illustrationRows },
+      { data: pageRows },
+      { data: elementRows },
+      { data: coverRow },
+    ] = await Promise.all([
+      client.from('qc_profiles').select('*').eq('book_id', idParsed.data).eq('user_id', req.user!.id).maybeSingle(),
+      client.from('qc_finding_states').select('*').eq('book_id', idParsed.data).eq('user_id', req.user!.id),
+      client.from('research_records').select('id, title, source_type, source_url, verification_status, summary').eq('book_id', idParsed.data).eq('user_id', req.user!.id),
+      client.from('book_plans').select('*').eq('book_id', idParsed.data).eq('user_id', req.user!.id).maybeSingle(),
+      client.from('book_continuity').select('*').eq('book_id', idParsed.data).eq('user_id', req.user!.id).maybeSingle(),
+      client.from('character_visual_references').select('*').eq('book_id', idParsed.data).eq('user_id', req.user!.id),
+      client.from('writer_drafts').select('*').eq('book_id', idParsed.data).eq('user_id', req.user!.id),
+      client.from('illustrations').select('*').eq('book_id', idParsed.data).eq('user_id', req.user!.id),
+      client.from('book_pages').select('*').eq('book_id', idParsed.data).eq('user_id', req.user!.id).order('page_number', { ascending: true }),
+      client.from('page_elements').select('*').eq('book_id', idParsed.data).eq('user_id', req.user!.id).order('z_index', { ascending: true }),
+      client.from('book_covers').select('*').eq('book_id', idParsed.data).eq('user_id', req.user!.id).maybeSingle(),
+    ]);
+
+    let activeProfile = bodyParsed.data.profile_id
+      ? resolveQcProfile(bodyParsed.data.profile_id)
+      : parseProfileRow(profileRow);
+    if (bodyParsed.data.profile_override) {
+      const merged = qcProfileConfigSchema.safeParse({
+        ...activeProfile,
+        ...bodyParsed.data.profile_override,
+      });
+      if (merged.success) activeProfile = merged.data;
+    }
+
+    const elementsByPage = new Map<string, DesignerElement[]>();
+    for (const el of Array.isArray(elementRows) ? elementRows : []) {
+      const pid = String(el.page_id ?? '');
+      if (!elementsByPage.has(pid)) elementsByPage.set(pid, []);
+      elementsByPage.get(pid)!.push(el as DesignerElement);
+    }
+
+    const pages: QcPageInput[] = (Array.isArray(pageRows) ? pageRows : []).map((p) => ({
+      id: String(p.id),
+      page_number: Number(p.page_number ?? 1),
+      title: String(p.title ?? 'Untitled Page'),
+      page_type: p.page_type ?? null,
+      approval_status: p.approval_status ?? null,
+      bleed_enabled: typeof p.bleed_enabled === 'boolean' ? p.bleed_enabled : null,
+      page_width_pt: typeof p.page_width_pt === 'number' ? p.page_width_pt : null,
+      page_height_pt: typeof p.page_height_pt === 'number' ? p.page_height_pt : null,
+      elements: elementsByPage.get(String(p.id)) ?? [],
+    }));
+
+    const characters: QcCharacterInput[] = Array.isArray(continuityRow?.characters)
+      ? (continuityRow.characters as QcCharacterInput[])
+      : [];
+
+    const cover: QcCoverInput | null = coverRow
+      ? {
+          id: String(coverRow.id),
+          title: coverRow.title ?? null,
+          finish: coverRow.finish ?? null,
+          elements: Array.isArray(coverRow.elements) ? (coverRow.elements as CoverElement[]) : [],
+          include_barcode_zone: Boolean(coverRow.include_barcode_zone),
+          page_count_override:
+            typeof coverRow.page_count_override === 'number' ? coverRow.page_count_override : null,
+        }
+      : null;
+
+    const report = evaluateBookQuality({
+      book: {
+        id: String(book.id),
+        title: String(book.title ?? ''),
+        subtitle: book.subtitle ?? null,
+        author_name: book.author_name ?? null,
+        description: book.description ?? null,
+        book_format: book.book_format ?? 'paperback',
+        interior_type: book.interior_type ?? 'black_and_white',
+        paper_type: book.paper_type ?? 'white',
+        ink_type: book.ink_type ?? 'black',
+        trim_size: book.trim_size ?? '8.5x11',
+        target_page_count: Number(book.target_page_count ?? 80),
+        bleed_config: book.bleed_config ?? 'no_bleed',
+        target_age_group: book.target_age_group ?? null,
+        language: book.language ?? 'English',
+        status: book.status ?? null,
+      },
+      research: (Array.isArray(researchRows) ? researchRows : []) as QcResearchInput[],
+      plan: (planRow ?? null) as QcPlanInput | null,
+      characters,
+      visualRefs: (Array.isArray(visualRefRows) ? visualRefRows : []) as QcVisualRefInput[],
+      drafts: (Array.isArray(draftRows) ? draftRows : []) as QcWriterDraftInput[],
+      illustrations: (Array.isArray(illustrationRows) ? illustrationRows : []) as QcIllustrationInput[],
+      pages,
+      cover,
+      profile: activeProfile,
+      findingStates: (Array.isArray(findingStates) ? findingStates : []) as QcFindingStateRecord[],
+      unsupportedGlyphsChecker: (samples) => {
+        const hitMap = new Map<string, { char: string; codePoint: string; count: number; pageNumber?: number; elementId?: string }>();
+        for (const s of samples) {
+          const misses = findUnsupportedGlyphs(s.text, 'sans', {
+            pageNumber: s.pageNumber,
+            elementId: s.elementId,
+          });
+          for (const m of misses) {
+            const prev = hitMap.get(m.codePoint);
+            if (prev) prev.count += m.count;
+            else hitMap.set(m.codePoint, { ...m });
+          }
+        }
+        return [...hitMap.values()];
+      },
+    });
+
+    const { data: persisted, error: rpcErr } = await client.rpc('record_validation_report', {
+      p_book_id: idParsed.data,
+      p_report: {
+        ruleset_version: report.rulesetVersion,
+        profile_id: report.profileId,
+        profile_config: report.profileConfig,
+        readiness_status: report.readinessStatus,
+        blocking_reasons: report.blockingReasons,
+        passed_count: report.passedCount,
+        warning_count: report.warningCount,
+        error_count: report.errorCount,
+        info_count: report.infoCount,
+        summary: report.summary,
+        findings: report.findings,
+        source_snapshot_meta: report.sourceSnapshotMeta,
+      },
+    });
+
+    if (rpcErr || !persisted) {
+      res.status(500).json({
+        error: 'qc_persist_failed',
+        message: 'Quality check ran but immutable report history could not be saved.',
+      });
+      return;
+    }
+
+    res.status(201).json({ report, historyEntry: persisted });
+  });
+
+  app.patch(
+    '/api/books/:id/qc/findings/:fingerprint',
+    writeLimiter,
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const fpParsed = fingerprintParamSchema.safeParse(decodeURIComponent(req.params.fingerprint ?? ''));
+      if (!idParsed.success || !fpParsed.success) {
+        res.status(400).json({ error: 'invalid_params' });
+        return;
+      }
+      const parsed = qcFindingActionSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
+        return;
+      }
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+
+      const { data: book } = await client
+        .from('books')
+        .select('id')
+        .eq('id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+      if (!book) {
+        res.status(404).json({ error: 'not_found', message: 'Book not found.' });
+        return;
+      }
+
+      const { data: saved, error } = await client
+        .from('qc_finding_states')
+        .upsert(
+          {
+            book_id: idParsed.data,
+            user_id: req.user!.id,
+            fingerprint: fpParsed.data,
+            status: parsed.data.status,
+            dismiss_reason: parsed.data.status === 'dismissed' ? parsed.data.reason : '',
+            resolution_note: parsed.data.resolution_note ?? '',
+            finding_title: parsed.data.finding_title ?? '',
+            module: parsed.data.module ?? null,
+            severity: parsed.data.severity ?? null,
+            reviewed_at: parsed.data.status === 'open' ? null : new Date().toISOString(),
+          },
+          { onConflict: 'book_id,fingerprint' },
+        )
+        .select('*')
+        .single();
+
+      if (error || !saved) {
+        res.status(500).json({ error: 'save_failed', message: 'Could not update finding status.' });
+        return;
+      }
+
+      res.json({ findingState: saved });
+    },
+  );
+
+  app.post(
+    '/api/books/:id/qc/findings/:fingerprint/suggest',
+    aiGenerationLimiter,
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const fpParsed = fingerprintParamSchema.safeParse(decodeURIComponent(req.params.fingerprint ?? ''));
+      if (!idParsed.success || !fpParsed.success) {
+        res.status(400).json({ error: 'invalid_params' });
+        return;
+      }
+      const parsed = qcSuggestRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
+        return;
+      }
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+
+      const { data: book } = await client
+        .from('books')
+        .select('id, title, target_age_group, language')
+        .eq('id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+      if (!book) {
+        res.status(404).json({ error: 'not_found', message: 'Book not found.' });
+        return;
+      }
+
+      const advisor = getQcAdvisor();
+      if (!advisor.isConfigured()) {
+        res.status(503).json({
+          error: 'provider_not_configured',
+          message: 'No server-side AI provider key (GEMINI_API_KEY) is configured for QC suggestions.',
+        });
+        return;
+      }
+
+      try {
+        const result = await advisor.suggestImprovement({
+          bookTitle: String(book.title ?? ''),
+          targetAgeGroup: String(book.target_age_group ?? '4–8'),
+          language: String(book.language ?? 'English'),
+          module: parsed.data.module,
+          severity: parsed.data.severity,
+          findingTitle: parsed.data.finding_title,
+          findingMessage: parsed.data.finding_message,
+          contextExcerpt: parsed.data.context_excerpt,
+        });
+
+        const { data: inserted, error: insertErr } = await client
+          .from('qc_suggestions')
+          .insert({
+            book_id: idParsed.data,
+            user_id: req.user!.id,
+            finding_fingerprint: fpParsed.data,
+            finding_title: parsed.data.finding_title,
+            module: parsed.data.module,
+            severity: parsed.data.severity,
+            status: 'pending',
+            proposal: result.proposal,
+            provider: result.provider,
+            model: result.model,
+            decision_note: '',
+          })
+          .select('*')
+          .single();
+
+        if (insertErr || !inserted) {
+          res.status(500).json({ error: 'save_failed', message: 'Suggestion generated but could not be saved.' });
+          return;
+        }
+
+        res.status(201).json({ suggestion: inserted });
+      } catch (err) {
+        if (err instanceof WriterProviderError) {
+          res.status(err.statusCode).json({ error: err.code, message: err.message });
+          return;
+        }
+        res.status(502).json({
+          error: 'suggestion_failed',
+          message: err instanceof Error ? err.message : 'Could not generate improvement suggestion.',
+        });
+      }
+    },
+  );
+
+  app.post(
+    '/api/books/:id/qc/suggestions/:suggestionId/review',
+    writeLimiter,
+    auth,
+    async (req: AuthenticatedRequest, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const sugParsed = uuidParamSchema.safeParse(req.params.suggestionId);
+      if (!idParsed.success || !sugParsed.success) {
+        res.status(400).json({ error: 'invalid_id' });
+        return;
+      }
+      const parsed = qcSuggestionReviewSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'validation_failed', issues: parsed.error.flatten().fieldErrors });
+        return;
+      }
+      const client = getClient(req.accessToken!);
+      if (!client) {
+        res.status(503).json({ error: 'supabase_not_configured' });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const { data: updated, error } = await client
+        .from('qc_suggestions')
+        .update({
+          status: parsed.data.decision,
+          decision_note: parsed.data.note ?? '',
+          reviewed_at: nowIso,
+          ...(parsed.data.decision === 'applied' ? { applied_at: nowIso } : {}),
+        })
+        .eq('id', sugParsed.data)
+        .eq('book_id', idParsed.data)
+        .eq('user_id', req.user!.id)
+        .select('*')
+        .maybeSingle();
+
+      if (error) {
+        res.status(500).json({ error: 'update_failed', message: 'Could not update suggestion decision.' });
+        return;
+      }
+      if (!updated) {
+        res.status(404).json({ error: 'not_found', message: 'Suggestion not found.' });
+        return;
+      }
+
+      res.json({ suggestion: updated });
+    },
+  );
 
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'not_found', message: 'API endpoint not found.' });

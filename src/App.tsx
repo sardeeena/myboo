@@ -17,6 +17,7 @@ import { MyBooksView } from './modules/MyBooksView.tsx';
 import { PageDesignerView } from './modules/PageDesignerView.tsx';
 import { PdfProductionView } from './modules/PdfProductionView.tsx';
 import { PhaseWorkspaceView } from './modules/PhaseWorkspaceView.tsx';
+import { QualityControlView } from './modules/QualityControlView.tsx';
 import { ResearchLabView } from './modules/ResearchLabView.tsx';
 import { SettingsView } from './modules/SettingsView.tsx';
 import { NAV_MODULES } from './types/studio.ts';
@@ -44,6 +45,7 @@ function StudioShell() {
     if (activeNav === 'illustrations') return <IllustrationLabView />;
     if (activeNav === 'designer') return <PageDesignerView />;
     if (activeNav === 'cover') return <CoverStudioView />;
+    if (activeNav === 'qc') return <QualityControlView />;
     if (activeNav === 'pdf') return <PdfProductionView />;
     if (activeNav === 'settings') return <SettingsView />;
     if (currentModule) return <PhaseWorkspaceView module={currentModule} />;

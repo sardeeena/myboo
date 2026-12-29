@@ -8,7 +8,7 @@ Workflow: **Research → Plan → Write → Illustrate → Design → Validate �
 
 - **Frontend:** React 19, TypeScript, Vite 8, Tailwind CSS v4
 - **Backend:** Node.js 22+ & Express (`server.ts` / `server/app.ts`)
-- **Database, Auth & Storage:** **Supabase** (PostgreSQL with RLS across 26 tables, Supabase Auth, private Storage buckets `book-assets` and `book-exports`)
+- **Database, Auth & Storage:** **Supabase** (PostgreSQL with RLS across 29 tables, Supabase Auth, private Storage buckets `book-assets` and `book-exports`)
 - **AI Text & Image Adapters:** Server-side `@google/genai` (Interactions API) behind provider-independent interfaces — **zero browser API keys**, **zero Firebase**
 
 ## Implemented Phases
@@ -29,10 +29,15 @@ Workflow: **Research → Plan → Write → Illustrate → Design → Validate �
   - 16 independently editable structured elements (never flattened) with text overflow warnings.
   - Illustration Lab asset picker preserving provenance, version refs, and private signed URLs.
   - 11 built-in reusable page templates + save/reuse custom layouts, bounded undo/redo, debounced autosave with crash recovery, optimistic concurrency conflict resolution (`409`), and immutable `page_versions` history.
-- **Phase 7 — Cover Studio & PDF Production:**
-  - Interactive wraparound cover editor (back + left hinge + spine + right hinge + front) using exact KDP cover geometry, spine-width formulas, bleed/fold/safe/barcode overlays, Illustration Lab artwork picker, optimistic concurrency (`409`), and immutable `cover_versions` with `auto_recovery` restore.
-  - Pure-TypeScript server-side vector PDF export engine (`pdf-lib`) generating print-ready Interior and Wraparound Cover PDFs with accurate `MediaBox`/`TrimBox`/`BleedBox`, alternating odd/even gutters, embedded PNG/JPEG artwork, optional proof guides, and SHA-256 checksums.
-  - Cloud exports upload to private `book-exports` storage with signed URLs; `POST /api/exports/local-pdf` streams real binary PDFs only in unconfigured local dev mode (returns `403` when Supabase is configured).
+- **Phase 7 — Quality Control (plus Cover Studio):**
+  - Unified Quality Control module (`QualityControlView`) composing the existing KDP, content safety, illustration QC, layout, cover, and Unicode font validators into one readiness dashboard (`Ready` / `Ready with Warnings` / `Blocked`).
+  - Configurable validation profiles, severity/module/state filters, review / dismiss (with reason) / resolve / reopen lifecycle, immutable sequential report history (`validation_reports`), and server-side AI improvement proposals requiring explicit human approval.
+  - Cover Studio remains intact with wraparound front/spine/back geometry, optimistic concurrency (`409`), and concurrency-safe `cover_versions` (migration `0008` row-level locking).
+- **Phase 8 — PDF Production:**
+  - Pure-TypeScript server-side vector PDF export engine (`pdf-lib` + `@pdf-lib/fontkit` + `bidi-js`) with bundled Noto/DejaVu Unicode fonts supporting English, Arabic (contextual shaping + RTL BiDi), Hebrew, Cyrillic, Greek, and Devanagari.
+  - Explicitly blocks export (`HTTP 422 unsupported_glyphs`) whenever a character cannot be rendered — never silently strips text.
+  - Accurate `MediaBox`/`TrimBox`/`BleedBox`, alternating odd/even gutters, embedded PNG/JPEG artwork, optional proof guides, and SHA-256 checksums.
+  - Cloud exports upload to private `book-exports` storage with signed URLs; `POST /api/exports/local-pdf` streams real binary PDFs only in unconfigured local dev mode (`403` otherwise).
 
 ## Local Development
 
@@ -50,4 +55,4 @@ Without Supabase credentials, the studio runs honestly in **Local Development Mo
 ## Documentation
 
 - [Architecture](docs/ARCHITECTURE.md)
-- [Supabase Setup & Migrations (`0001`–`0007`)](docs/SUPABASE_SETUP.md)
+- [Supabase Setup & Migrations (`0001`–`0008`)](docs/SUPABASE_SETUP.md)

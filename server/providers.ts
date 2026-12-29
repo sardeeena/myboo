@@ -763,3 +763,173 @@ export function getImageProviderDescriptor(): {
     capabilities: getImageCapabilitiesForModel(cfg.aiImageProvider, cfg.aiImageModel),
   };
 }
+
+// =============================================================================
+// Phase 7 — Quality Control AI Improvement Advisor (human approval required)
+// =============================================================================
+
+export interface QcSuggestionInput {
+  bookTitle: string;
+  targetAgeGroup: string;
+  language: string;
+  module: string;
+  severity: string;
+  findingTitle: string;
+  findingMessage: string;
+  contextExcerpt?: string;
+}
+
+export interface QcSuggestionResult {
+  proposal: {
+    summary: string;
+    suggestedText?: string;
+    actionSteps: string[];
+    rationale: string;
+    caution?: string;
+  };
+  provider: string;
+  model: string;
+}
+
+export interface QcAdvisorAdapter {
+  readonly name: string;
+  readonly model: string;
+  isConfigured(): boolean;
+  suggestImprovement(input: QcSuggestionInput): Promise<QcSuggestionResult>;
+}
+
+const QC_SUGGESTION_SCHEMA = {
+  type: 'object',
+  properties: {
+    summary: { type: 'string', description: 'One-sentence summary of the proposed fix.' },
+    suggestedText: {
+      type: 'string',
+      description: 'Optional revised children-friendly copy when applicable.',
+    },
+    actionSteps: {
+      type: 'array',
+      items: { type: 'string' },
+      description: '2-4 concrete steps the editor can take to resolve the finding.',
+    },
+    rationale: {
+      type: 'string',
+      description: 'Brief explanation of why this resolves the quality issue.',
+    },
+    caution: {
+      type: 'string',
+      description: 'Honest note about what a human editor must still verify.',
+    },
+  },
+  required: ['summary', 'actionSteps', 'rationale'],
+};
+
+export class GeminiQcAdvisorAdapter implements QcAdvisorAdapter {
+  readonly name = 'gemini';
+  readonly model: string;
+  private readonly apiKey: string;
+  private readonly timeoutMs: number;
+
+  constructor(apiKey: string, model: string, timeoutMs = 30000) {
+    this.apiKey = apiKey;
+    this.model = model;
+    this.timeoutMs = timeoutMs;
+  }
+
+  isConfigured(): boolean {
+    return Boolean(this.apiKey && this.apiKey.trim().length > 0);
+  }
+
+  async suggestImprovement(input: QcSuggestionInput): Promise<QcSuggestionResult> {
+    if (!this.isConfigured()) {
+      throw new WriterProviderError(
+        'provider_not_configured',
+        'No server-side AI provider key (GEMINI_API_KEY) is configured for QC suggestions.',
+        503,
+      );
+    }
+
+    const ai = new GoogleGenAI({
+      apiKey: this.apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+
+    const prompt = [
+      `Book: "${input.bookTitle}" (ages ${input.targetAgeGroup}, language: ${input.language})`,
+      `QC Module: ${input.module} | Severity: ${input.severity}`,
+      `Finding: ${input.findingTitle}`,
+      `Details: ${input.findingMessage}`,
+      ...(input.contextExcerpt ? [`Excerpt: ${input.contextExcerpt}`] : []),
+      '',
+      'Provide a concise, practical improvement proposal for the human editor to review.',
+      'Do NOT fabricate facts, citations, or Amazon KDP rules. Never claim automated review replaces human judgment.',
+    ].join('\n');
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('Request timeout exceeded')), this.timeoutMs);
+      });
+      const interactionPromise = ai.interactions.create({
+        model: this.model,
+        input: prompt,
+        system_instruction:
+          'You are a careful children’s publishing QC editor. Output structured JSON proposing fixes that require explicit human approval before applying.',
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: QC_SUGGESTION_SCHEMA,
+        },
+      });
+      const interaction = await Promise.race([interactionPromise, timeoutPromise]);
+      const rawText = (interaction.output_text ?? '').trim();
+      if (!rawText) {
+        throw new WriterProviderError(
+          'malformed_ai_response',
+          'The AI provider returned an empty QC suggestion.',
+          502,
+        );
+      }
+      const parsed = JSON.parse(rawText) as Record<string, unknown>;
+      const summary = typeof parsed.summary === 'string' && parsed.summary.trim()
+        ? parsed.summary.trim()
+        : 'Review the flagged finding and apply the suggested steps.';
+      const actionSteps = Array.isArray(parsed.actionSteps)
+        ? parsed.actionSteps.filter((s): s is string => typeof s === 'string' && s.trim().length > 0).slice(0, 6)
+        : [];
+      const rationale = typeof parsed.rationale === 'string' ? parsed.rationale.trim() : '';
+      const suggestedText =
+        typeof parsed.suggestedText === 'string' && parsed.suggestedText.trim()
+          ? parsed.suggestedText.trim()
+          : undefined;
+      const caution =
+        typeof parsed.caution === 'string' && parsed.caution.trim()
+          ? parsed.caution.trim()
+          : 'Verify this proposal manually before applying it to your manuscript or print layout.';
+
+      return {
+        proposal: {
+          summary,
+          suggestedText,
+          actionSteps: actionSteps.length > 0 ? actionSteps : ['Review the linked page or asset directly.', 'Update content or layout and re-run QC.'],
+          rationale: rationale || 'Addresses the specific issue raised by the automated QC check.',
+          caution,
+        },
+        provider: this.name,
+        model: this.model,
+      };
+    } catch (err) {
+      if (err instanceof WriterProviderError) throw err;
+      const mapped = sanitizeProviderErrorMessage(err);
+      throw new WriterProviderError(mapped.code, mapped.message, mapped.statusCode);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+}
+
+export function createConfiguredQcAdvisor(): QcAdvisorAdapter {
+  const cfg = getServerConfig();
+  return new GeminiQcAdvisorAdapter(cfg.geminiApiKey, cfg.aiTextModel, Math.min(cfg.aiRequestTimeoutMs, 30000));
+}
+

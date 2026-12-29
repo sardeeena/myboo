@@ -47,6 +47,7 @@ export function PdfProductionView() {
   const [generating, setGenerating] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<ExportRecord | null>(null);
   const [expandedExportId, setExpandedExportId] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   const kdpSpec: KdpSpecInput | null = useMemo(() => {
     if (!activeBook) return null;
@@ -112,6 +113,7 @@ export function PdfProductionView() {
   const handleGenerate = async () => {
     if (!activeBook) return;
     setGenerating(true);
+    setExportError(null);
     try {
       if (isCloud && accessToken) {
         const res = await generateCloudPdfExport(
@@ -141,7 +143,9 @@ export function PdfProductionView() {
         );
       }
     } catch (err) {
-      showNotice('error', err instanceof Error ? err.message : 'PDF generation failed.');
+      const message = err instanceof Error ? err.message : 'PDF generation failed.';
+      setExportError(message);
+      showNotice('error', message);
     } finally {
       setGenerating(false);
     }
@@ -215,6 +219,14 @@ export function PdfProductionView() {
           </button>
           <button
             type="button"
+            onClick={() => setActiveNav('qc')}
+            className="px-3 py-1.5 rounded border border-border bg-paper text-xs text-ink flex items-center gap-1.5 cursor-pointer"
+          >
+            <ShieldAlert className="w-3.5 h-3.5" />
+            Quality Control
+          </button>
+          <button
+            type="button"
             onClick={loadData}
             className="p-1.5 rounded border border-border bg-paper text-ink cursor-pointer"
             title="Refresh"
@@ -238,6 +250,19 @@ export function PdfProductionView() {
           </p>
         </div>
       </div>
+
+      {exportError && (
+        <div
+          role="alert"
+          className="bg-status-err-bg border border-status-err/30 rounded-lg px-4 py-3 text-xs text-status-err flex items-start gap-2.5"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+          <div className="space-y-0.5">
+            <p className="font-medium">PDF Export Blocked</p>
+            <p>{exportError}</p>
+          </div>
+        </div>
+      )}
 
       {/* Main Grid: Generator + Pre-flight */}
       <div className="grid grid-cols-1 lg:grid-cols-[1.1fr_0.9fr] gap-5">

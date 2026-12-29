@@ -1,10 +1,8 @@
 import crypto from 'node:crypto';
 import {
   PDFDocument,
-  StandardFonts,
   rgb,
   degrees,
-  type PDFFont,
   type PDFImage,
   type PDFPage,
   type RGB,
@@ -29,6 +27,21 @@ import {
   type CoverElement,
   type CoverWrapGeometryPt,
 } from '../shared/coverSchemas.ts';
+import {
+  PdfUnsupportedTextError,
+  createUnicodeFontBundle,
+  detectParagraphDirection,
+  drawUnicodeTextLine,
+  drawUnicodeWrappedText,
+  findUnsupportedGlyphs,
+  hasRtlCharacters,
+  normalizeLineBreaks,
+  pickBaseFontKey,
+  type UnicodeFontBundle,
+  type UnicodeFontKey,
+} from './pdfUnicode.ts';
+
+export { PdfUnsupportedTextError, findUnsupportedGlyphs, hasRtlCharacters };
 
 export interface PdfImageAssetInput {
   id: string;
@@ -56,6 +69,8 @@ export interface PdfExportResult {
   heightIn: number;
   embeddedImageCount: number;
   skippedImageCount: number;
+  embeddedFonts: string[];
+  hasRtlText: boolean;
   rulesetVersion: string;
   warnings: PdfGenerationWarning[];
 }
@@ -116,135 +131,70 @@ function hexToRgb(hex: string): RGB {
   );
 }
 
-/** Sanitize strings so WinAnsi standard PDF fonts never throw encoding errors. */
-function toWinAnsiSafe(text: string): string {
-  return text
-    .replace(/[\u2018\u2019]/g, "'")
-    .replace(/[\u201C\u201D]/g, '"')
-    .replace(/[\u2013\u2014]/g, '-')
-    .replace(/\u2026/g, '...')
-    .replace(/\u00A0/g, ' ')
-    .replace(/\u2022/g, '*')
-    .replace(/[^\x20-\x7E\xA1-\xFF\n]/g, '');
-}
-
-interface FontBundle {
-  sans: PDFFont;
-  sansBold: PDFFont;
-  sansItalic: PDFFont;
-  sansBoldItalic: PDFFont;
-  serif: PDFFont;
-  serifBold: PDFFont;
-  serifItalic: PDFFont;
-  mono: PDFFont;
-  monoBold: PDFFont;
-}
-
-async function loadStandardFontBundle(doc: PDFDocument): Promise<FontBundle> {
-  const [sans, sansBold, sansItalic, sansBoldItalic, serif, serifBold, serifItalic, mono, monoBold] =
-    await Promise.all([
-      doc.embedFont(StandardFonts.Helvetica),
-      doc.embedFont(StandardFonts.HelveticaBold),
-      doc.embedFont(StandardFonts.HelveticaOblique),
-      doc.embedFont(StandardFonts.HelveticaBoldOblique),
-      doc.embedFont(StandardFonts.TimesRoman),
-      doc.embedFont(StandardFonts.TimesRomanBold),
-      doc.embedFont(StandardFonts.TimesRomanItalic),
-      doc.embedFont(StandardFonts.Courier),
-      doc.embedFont(StandardFonts.CourierBold),
-    ]);
-  return { sans, sansBold, sansItalic, sansBoldItalic, serif, serifBold, serifItalic, mono, monoBold };
-}
-
-function pickFont(bundle: FontBundle, family?: string, weight?: string | number, style?: string): PDFFont {
-  const fam = (family ?? '').toLowerCase();
-  const isBold =
-    weight === 'bold' ||
-    weight === '700' ||
-    weight === '600' ||
-    (typeof weight === 'number' && weight >= 600);
-  const isItalic = style === 'italic';
-
-  if (fam.includes('mono') || fam.includes('courier')) {
-    return isBold ? bundle.monoBold : bundle.mono;
+/**
+ * Checks whether `text` has any unrenderable glyphs for the embedded Unicode font suite.
+ * Never strips or silently alters characters.
+ */
+function checkTextGlyphs(
+  bundle: UnicodeFontBundle,
+  text: string,
+  fontKey: UnicodeFontKey,
+  ctx?: { pageNumber?: number; elementId?: string },
+): boolean {
+  const missing = findUnsupportedGlyphs(text, fontKey, ctx);
+  if (missing.length > 0) {
+    bundle.recordUnsupported(missing);
+    return false;
   }
-  if (fam.includes('fraunces') || fam.includes('georgia') || fam.includes('serif') || fam.includes('times')) {
-    if (isBold) return bundle.serifBold;
-    if (isItalic) return bundle.serifItalic;
-    return bundle.serif;
-  }
-  if (isBold && isItalic) return bundle.sansBoldItalic;
-  if (isBold) return bundle.sansBold;
-  if (isItalic) return bundle.sansItalic;
-  return bundle.sans;
+  return true;
 }
 
-function wrapTextLines(text: string, font: PDFFont, fontSize: number, maxWidth: number): string[] {
-  const safeW = Math.max(12, maxWidth);
-  const out: string[] = [];
-  const paragraphs = toWinAnsiSafe(text).split(/\r?\n/);
-  for (const para of paragraphs) {
-    if (!para.trim()) {
-      out.push('');
-      continue;
-    }
-    const words = para.split(/\s+/);
-    let line = '';
-    for (const word of words) {
-      const candidate = line ? `${line} ${word}` : word;
-      if (font.widthOfTextAtSize(candidate, fontSize) <= safeW) {
-        line = candidate;
-      } else {
-        if (line) out.push(line);
-        line = word;
-      }
-    }
-    if (line) out.push(line);
-  }
-  return out;
-}
-
-function drawWrappedText(
+/**
+ * Draws a single line rotated -90 degrees (top-to-bottom spine text) while preserving
+ * full Unicode script fallback, Arabic contextual shaping, and BiDi visual order.
+ */
+async function drawRotatedUnicodeSpineLine(
   page: PDFPage,
   text: string,
+  bundle: UnicodeFontBundle,
   opts: {
-    x: number;
-    yTop: number; // PDF y-coordinate of TOP of text box
-    width: number;
+    centerX: number;
+    yTop: number;
     height: number;
-    font: PDFFont;
+    fontKey: UnicodeFontKey;
     fontSize: number;
-    lineHeight: number;
     color: RGB;
-    align: 'left' | 'center' | 'right' | 'justify';
-    padding: number;
     opacity?: number;
+    ctx?: { elementId?: string };
   },
-) {
-  const innerW = Math.max(8, opts.width - opts.padding * 2);
-  const lines = wrapTextLines(text, opts.font, opts.fontSize, innerW);
-  const lineBoxH = opts.fontSize * opts.lineHeight;
-  let cursorY = opts.yTop - opts.padding - opts.fontSize;
-  const bottomLimit = opts.yTop - opts.height + opts.padding - opts.fontSize * 0.25;
+): Promise<{ hasRtl: boolean }> {
+  const clean = normalizeLineBreaks(text).replace(/\n+/g, ' ').trim();
+  if (!clean) return { hasRtl: false };
+  if (!checkTextGlyphs(bundle, clean, opts.fontKey, opts.ctx)) {
+    return { hasRtl: hasRtlCharacters(clean) };
+  }
+  const baseDir = detectParagraphDirection(clean);
+  const runs = bundle.shapeAndReorderLine(clean, baseDir, opts.fontKey);
+  const totalWidth = runs.reduce((sum, r) => sum + r.widthAt1pt * opts.fontSize, 0);
+  let cursorY = opts.yTop - Math.max(12, (opts.height - totalWidth) / 2);
 
-  for (const line of lines) {
-    if (cursorY < bottomLimit) break;
-    if (line) {
-      const lw = opts.font.widthOfTextAtSize(line, opts.fontSize);
-      let drawX = opts.x + opts.padding;
-      if (opts.align === 'center') drawX = opts.x + opts.padding + (innerW - lw) / 2;
-      else if (opts.align === 'right') drawX = opts.x + opts.width - opts.padding - lw;
-      page.drawText(line, {
-        x: drawX,
+  for (const run of runs) {
+    const runW = run.widthAt1pt * opts.fontSize;
+    if (run.text.length > 0) {
+      const pdfFont = await bundle.getFont(run.fontKey);
+      page.drawText(run.text, {
+        x: opts.centerX - opts.fontSize * 0.35,
         y: cursorY,
         size: opts.fontSize,
-        font: opts.font,
+        font: pdfFont,
         color: opts.color,
         opacity: opts.opacity ?? 1,
+        rotate: degrees(-90),
       });
     }
-    cursorY -= lineBoxH;
+    cursorY -= runW;
   }
+  return { hasRtl: baseDir === 'rtl' || hasRtlCharacters(clean) };
 }
 
 async function embedImageCached(
@@ -399,15 +349,16 @@ export async function generateInteriorPdf(input: {
   }
 
   const doc = await PDFDocument.create();
-  doc.setTitle(toWinAnsiSafe(book.title || 'MyBoo Book Interior'));
-  doc.setAuthor(toWinAnsiSafe(book.author_name || ''));
-  doc.setSubject(toWinAnsiSafe(book.subtitle || 'Children’s Book Interior PDF'));
-  doc.setKeywords((book.keywords ?? []).map(toWinAnsiSafe));
-  doc.setCreator('MyBoo Book Studio (Phase 7 PDF Engine)');
-  doc.setProducer(`MyBoo Book Studio / pdf-lib / ${KDP_RULESET_METADATA.version}`);
+  doc.setTitle(normalizeLineBreaks(book.title || 'MyBoo Book Interior'));
+  doc.setAuthor(normalizeLineBreaks(book.author_name || ''));
+  doc.setSubject(normalizeLineBreaks(book.subtitle || 'Children’s Book Interior PDF'));
+  doc.setKeywords((book.keywords ?? []).map((kw) => normalizeLineBreaks(String(kw))));
+  doc.setCreator('MyBoo Book Studio (Phase 8 PDF Engine)');
+  doc.setProducer(`MyBoo Book Studio / pdf-lib + fontkit / ${KDP_RULESET_METADATA.version}`);
   doc.setCreationDate(new Date());
 
-  const fonts = await loadStandardFontBundle(doc);
+  const unicodeFonts = createUnicodeFontBundle(doc);
+  let hasRtlText = false;
   const imageCache = new Map<string, PDFImage>();
   let embeddedImageCount = 0;
   let skippedImageCount = 0;
@@ -600,10 +551,10 @@ export async function generateInteriorPdf(input: {
 
       if (el.element_type === 'tracing_letters') {
         const rows = Math.max(1, Math.min(6, Number(c.rows ?? 2)));
-        const text = toWinAnsiSafe(String(c.text ?? 'A  a  A  a'));
+        const text = normalizeLineBreaks(String(c.text ?? 'A  a  A  a'));
         const lc = parseHexColor(s.lineColor ?? '#B5AFA2', '#B5AFA2')!.color;
         const tc = parseHexColor(s.color ?? '#8A8478', '#8A8478')!.color;
-        const font = pickFont(fonts, s.fontFamily, s.fontWeight, s.fontStyle);
+        const fontKey = pickBaseFontKey(s.fontFamily, s.fontWeight, s.fontStyle);
         const fSize = Math.max(10, Math.min(72, Number(s.fontSize ?? 34)));
         const rowH = el.height / rows;
         for (let i = 0; i < rows; i += 1) {
@@ -611,15 +562,18 @@ export async function generateInteriorPdf(input: {
           const rBot = rTop - rowH;
           pdfPage.drawLine({ start: { x, y: rTop - 4 }, end: { x: x + el.width, y: rTop - 4 }, thickness: 0.6, color: lc });
           pdfPage.drawLine({ start: { x, y: rBot + 4 }, end: { x: x + el.width, y: rBot + 4 }, thickness: 0.6, color: lc });
-          const tw = font.widthOfTextAtSize(text, fSize);
-          pdfPage.drawText(text, {
-            x: x + Math.max(4, (el.width - tw) / 2),
+          const res = await drawUnicodeTextLine(pdfPage, text, unicodeFonts, {
+            x: x + 4,
             y: rBot + (rowH - fSize) / 2 + 4,
-            size: fSize,
-            font,
+            maxWidth: Math.max(8, el.width - 8),
+            fontKey,
+            fontSize: fSize,
             color: tc,
             opacity: 0.48,
+            align: 'center',
+            ctx: { pageNumber: pg.page_number, elementId: el.id },
           });
+          if (res.direction === 'rtl') hasRtlText = true;
         }
         continue;
       }
@@ -631,13 +585,17 @@ export async function generateInteriorPdf(input: {
         let gridTop = yTop;
         let gridH = el.height;
         if (typeof c.label === 'string' && c.label.trim()) {
-          pdfPage.drawText(toWinAnsiSafe(c.label), {
+          const res = await drawUnicodeTextLine(pdfPage, c.label, unicodeFonts, {
             x: x + 2,
             y: yTop - 10,
-            size: 9,
-            font: fonts.sans,
+            maxWidth: Math.max(8, el.width - 4),
+            fontKey: 'sans',
+            fontSize: 9,
             color: hexToRgb('#5C574E'),
+            align: detectParagraphDirection(c.label) === 'rtl' ? 'right' : 'left',
+            ctx: { pageNumber: pg.page_number, elementId: el.id },
           });
+          if (res.direction === 'rtl') hasRtlText = true;
           gridTop -= 16;
           gridH = Math.max(20, el.height - 16);
         }
@@ -655,18 +613,29 @@ export async function generateInteriorPdf(input: {
       }
 
       if (el.element_type === 'answer_area') {
-        drawWrappedText(pdfPage, String(c.label ?? 'Answer space'), {
+        const res = await drawUnicodeWrappedText(pdfPage, String(c.label ?? 'Answer space'), unicodeFonts, {
           x,
           yTop,
           width: el.width,
           height: el.height,
-          font: fonts.sans,
+          fontKey: 'sans',
           fontSize: 10,
           lineHeight: 1.35,
           color: hexToRgb('#5C574E'),
-          align: 'left',
+          align: 'auto',
           padding: Number(s.padding ?? 8),
+          ctx: { pageNumber: pg.page_number, elementId: el.id },
         });
+        if (res.hasRtl) hasRtlText = true;
+        if (res.overflowed) {
+          warnings.push({
+            code: 'text_overflow',
+            severity: 'error',
+            pageNumber: pg.page_number,
+            elementId: el.id,
+            message: `p.${pg.page_number}: Answer area text exceeds its bounding box height.`,
+          });
+        }
         continue;
       }
 
@@ -675,20 +644,24 @@ export async function generateInteriorPdf(input: {
         const right = Array.isArray(c.right_items) ? (c.right_items as string[]) : ['1', '2', '3'];
         const pad = Number(s.padding ?? 14);
         const fSize = Number(s.fontSize ?? 13);
-        const font = pickFont(fonts, s.fontFamily, s.fontWeight, s.fontStyle);
+        const fontKey = pickBaseFontKey(s.fontFamily, s.fontWeight, s.fontStyle);
         const textCol = parseHexColor(s.color ?? '#1F1D1A', '#1F1D1A')!.color;
         const count = Math.max(left.length, right.length, 1);
         const rowH = (el.height - pad * 2) / count;
         for (let i = 0; i < count; i += 1) {
           const cy = yTop - pad - i * rowH - rowH / 2;
           if (left[i]) {
-            pdfPage.drawText(toWinAnsiSafe(left[i]), {
+            const res = await drawUnicodeTextLine(pdfPage, String(left[i]), unicodeFonts, {
               x: x + pad,
               y: cy - fSize / 3,
-              size: fSize,
-              font,
+              maxWidth: Math.max(12, el.width * 0.36 - pad),
+              fontKey,
+              fontSize: fSize,
               color: textCol,
+              align: 'left',
+              ctx: { pageNumber: pg.page_number, elementId: el.id },
             });
+            if (res.direction === 'rtl') hasRtlText = true;
             pdfPage.drawCircle({
               x: x + el.width * 0.4,
               y: cy,
@@ -697,20 +670,23 @@ export async function generateInteriorPdf(input: {
             });
           }
           if (right[i]) {
-            const rw = font.widthOfTextAtSize(toWinAnsiSafe(right[i]), fSize);
             pdfPage.drawCircle({
               x: x + el.width * 0.6,
               y: cy,
               size: 3.5,
               color: hexToRgb('#B87D2F'),
             });
-            pdfPage.drawText(toWinAnsiSafe(right[i]), {
-              x: x + el.width - pad - rw,
+            const res = await drawUnicodeTextLine(pdfPage, String(right[i]), unicodeFonts, {
+              x: x + el.width * 0.64,
               y: cy - fSize / 3,
-              size: fSize,
-              font,
+              maxWidth: Math.max(12, el.width * 0.36 - pad),
+              fontKey,
+              fontSize: fSize,
               color: textCol,
+              align: 'right',
+              ctx: { pageNumber: pg.page_number, elementId: el.id },
             });
+            if (res.direction === 'rtl') hasRtlText = true;
           }
         }
         continue;
@@ -720,26 +696,45 @@ export async function generateInteriorPdf(input: {
         const items = Array.isArray(c.qa_items) ? (c.qa_items as Array<{ q?: string; a?: string }>) : [];
         const pad = Number(s.padding ?? 12);
         const fSize = Number(s.fontSize ?? 12.5);
-        const font = pickFont(fonts, s.fontFamily, '600', s.fontStyle);
+        const qFontKey = pickBaseFontKey(s.fontFamily, '600', s.fontStyle);
+        const aFontKey = pickBaseFontKey(s.fontFamily, '400', s.fontStyle);
         const textCol = parseHexColor(s.color ?? '#1F1D1A', '#1F1D1A')!.color;
         const rowH = (el.height - pad * 2) / Math.max(1, items.length);
-        items.forEach((item, idx) => {
+        for (let idx = 0; idx < items.length; idx += 1) {
+          const item = items[idx];
           const qTop = yTop - pad - idx * rowH;
-          pdfPage.drawText(toWinAnsiSafe(item.q ?? ''), {
-            x: x + pad,
-            y: qTop - fSize,
-            size: fSize,
-            font,
-            color: textCol,
-          });
-          if (item.a) {
-            pdfPage.drawText(toWinAnsiSafe(item.a), {
+          const qText = String(item.q ?? '');
+          if (qText) {
+            const res = await drawUnicodeWrappedText(pdfPage, qText, unicodeFonts, {
               x: x + pad,
-              y: qTop - fSize * 2.4,
-              size: fSize,
-              font: fonts.sans,
+              yTop: qTop,
+              width: Math.max(16, el.width - pad * 2),
+              height: Math.max(fSize * 2, rowH * 0.55),
+              fontKey: qFontKey,
+              fontSize: fSize,
+              lineHeight: 1.25,
               color: textCol,
+              align: 'auto',
+              padding: 0,
+              ctx: { pageNumber: pg.page_number, elementId: el.id },
             });
+            if (res.hasRtl) hasRtlText = true;
+          }
+          if (item.a) {
+            const res = await drawUnicodeWrappedText(pdfPage, String(item.a), unicodeFonts, {
+              x: x + pad,
+              yTop: qTop - fSize * 1.4,
+              width: Math.max(16, el.width - pad * 2),
+              height: Math.max(fSize * 2, rowH * 0.55),
+              fontKey: aFontKey,
+              fontSize: fSize,
+              lineHeight: 1.25,
+              color: textCol,
+              align: 'auto',
+              padding: 0,
+              ctx: { pageNumber: pg.page_number, elementId: el.id },
+            });
+            if (res.hasRtl) hasRtlText = true;
           } else {
             pdfPage.drawLine({
               start: { x: x + pad, y: qTop - fSize * 2.6 },
@@ -748,52 +743,75 @@ export async function generateInteriorPdf(input: {
               color: hexToRgb('#B5AFA2'),
             });
           }
-        });
+        }
         continue;
       }
 
       if (el.element_type === 'vocabulary_list') {
         const entries = Array.isArray(c.entries) ? (c.entries as Array<{ word?: string; definition?: string }>) : [];
         const text = entries.map((e) => `${e.word ?? ''}: ${e.definition ?? ''}`).join('\n');
-        drawWrappedText(pdfPage, text, {
+        const res = await drawUnicodeWrappedText(pdfPage, text, unicodeFonts, {
           x,
           yTop,
           width: el.width,
           height: el.height,
-          font: pickFont(fonts, s.fontFamily, s.fontWeight, s.fontStyle),
+          fontKey: pickBaseFontKey(s.fontFamily, s.fontWeight, s.fontStyle),
           fontSize: Number(s.fontSize ?? 12),
           lineHeight: Number(s.lineHeight ?? 1.55),
           color: parseHexColor(s.color ?? '#1F1D1A', '#1F1D1A')!.color,
-          align: 'left',
+          align: s.textAlign ?? 'auto',
           padding: Number(s.padding ?? 12),
           opacity,
+          ctx: { pageNumber: pg.page_number, elementId: el.id },
         });
+        if (res.hasRtl) hasRtlText = true;
+        if (res.overflowed) {
+          warnings.push({
+            code: 'text_overflow',
+            severity: 'error',
+            pageNumber: pg.page_number,
+            elementId: el.id,
+            message: `p.${pg.page_number}: Vocabulary list exceeds its bounding box height.`,
+          });
+        }
         continue;
       }
 
       // Standard text blocks: heading, text, instruction, caption, page_number, number_label
       const text = String(c.text ?? '');
       if (text) {
-        const font = pickFont(
-          fonts,
+        const fontKey = pickBaseFontKey(
           s.fontFamily,
           s.fontWeight ?? (el.element_type === 'heading' ? '600' : '400'),
           s.fontStyle,
         );
         const textCol = parseHexColor(s.color ?? '#1F1D1A', '#1F1D1A')!.color;
-        drawWrappedText(pdfPage, text, {
+        const alignPref =
+          s.textAlign ?? (hasRtlCharacters(text) ? 'auto' : 'left');
+        const res = await drawUnicodeWrappedText(pdfPage, text, unicodeFonts, {
           x,
           yTop,
           width: el.width,
           height: el.height,
-          font,
+          fontKey,
           fontSize: Number(s.fontSize ?? (el.element_type === 'heading' ? 22 : 12)),
           lineHeight: Number(s.lineHeight ?? 1.35),
           color: textCol,
-          align: s.textAlign ?? 'left',
+          align: alignPref,
           padding: Number(s.padding ?? 4),
           opacity,
+          ctx: { pageNumber: pg.page_number, elementId: el.id },
         });
+        if (res.hasRtl) hasRtlText = true;
+        if (res.overflowed) {
+          warnings.push({
+            code: 'text_overflow',
+            severity: 'error',
+            pageNumber: pg.page_number,
+            elementId: el.id,
+            message: `p.${pg.page_number}: Text in "${el.name || el.element_type}" overflows its box height (${res.lineCount} wrapped lines). Enlarge the box or shorten text.`,
+          });
+        }
       }
     }
 
@@ -820,6 +838,11 @@ export async function generateInteriorPdf(input: {
     }
   }
 
+  // Block export explicitly if ANY character cannot be rendered by embedded Unicode fonts
+  if (unicodeFonts.unsupportedGlyphs.length > 0) {
+    throw new PdfUnsupportedTextError(unicodeFonts.unsupportedGlyphs);
+  }
+
   const pdfBytes = await doc.save();
   return {
     pdfBytes,
@@ -830,6 +853,8 @@ export async function generateInteriorPdf(input: {
     heightIn: ptToIn(firstGeom.pdfHeightPt),
     embeddedImageCount,
     skippedImageCount,
+    embeddedFonts: Array.from(unicodeFonts.embedded.keys()),
+    hasRtlText,
     rulesetVersion: KDP_RULESET_METADATA.version,
     warnings,
   };
@@ -867,13 +892,14 @@ export async function generateCoverPdf(input: {
     }));
 
   const doc = await PDFDocument.create();
-  doc.setTitle(toWinAnsiSafe(`${input.book.title || 'Book'} — Wraparound Cover`));
-  doc.setAuthor(toWinAnsiSafe(input.book.author_name || ''));
-  doc.setCreator('MyBoo Book Studio (Phase 7 Cover PDF Engine)');
-  doc.setProducer(`MyBoo Book Studio / pdf-lib / ${KDP_RULESET_METADATA.version}`);
+  doc.setTitle(normalizeLineBreaks(`${input.book.title || 'Book'} — Wraparound Cover`));
+  doc.setAuthor(normalizeLineBreaks(input.book.author_name || ''));
+  doc.setCreator('MyBoo Book Studio (Phase 8 Cover PDF Engine)');
+  doc.setProducer(`MyBoo Book Studio / pdf-lib + fontkit / ${KDP_RULESET_METADATA.version}`);
   doc.setCreationDate(new Date());
 
-  const fonts = await loadStandardFontBundle(doc);
+  const unicodeFonts = createUnicodeFontBundle(doc);
+  let hasRtlText = false;
   const imageCache = new Map<string, PDFImage>();
   let embeddedImageCount = 0;
   let skippedImageCount = 0;
@@ -951,46 +977,58 @@ export async function generateCoverPdf(input: {
     // Vertical spine text rotated -90 deg (reads top-to-bottom per US/KDP convention)
     if (el.zone === 'spine') {
       if (!geometry.spineTextAllowed) continue;
-      const txt = toWinAnsiSafe(String(c.text ?? '').trim());
+      const txt = normalizeLineBreaks(String(c.text ?? '')).trim();
       if (!txt) continue;
-      const font = pickFont(fonts, s.fontFamily, s.fontWeight ?? '600', s.fontStyle);
+      const fontKey = pickBaseFontKey(s.fontFamily, s.fontWeight ?? '600', s.fontStyle);
       const fSize = Math.max(5.5, Number(s.fontSize ?? 9));
       const color = parseHexColor(s.color ?? '#FAF7F1', '#FAF7F1')!.color;
-      const tw = font.widthOfTextAtSize(txt, fSize);
       const centerX = geometry.spineRectPt.x + geometry.spineRectPt.width / 2;
-      const startY = yTop - Math.max(12, (el.height - tw) / 2);
-      page.drawText(txt, {
-        x: centerX - fSize * 0.35,
-        y: startY,
-        size: fSize,
-        font,
+      const res = await drawRotatedUnicodeSpineLine(page, txt, unicodeFonts, {
+        centerX,
+        yTop,
+        height: el.height,
+        fontKey,
+        fontSize: fSize,
         color,
-        rotate: degrees(-90),
+        opacity,
+        ctx: { elementId: el.id },
       });
+      if (res.hasRtl) hasRtlText = true;
       continue;
     }
 
     const txt = String(c.text ?? '');
     if (txt) {
-      const font = pickFont(
-        fonts,
+      const fontKey = pickBaseFontKey(
         s.fontFamily,
         s.fontWeight ?? (el.element_type === 'heading' ? '700' : '400'),
         s.fontStyle,
       );
-      drawWrappedText(page, txt, {
+      const alignPref =
+        s.textAlign ?? (hasRtlCharacters(txt) ? 'auto' : 'left');
+      const res = await drawUnicodeWrappedText(page, txt, unicodeFonts, {
         x,
         yTop,
         width: el.width,
         height: el.height,
-        font,
+        fontKey,
         fontSize: Number(s.fontSize ?? (el.element_type === 'heading' ? 30 : 13)),
         lineHeight: Number(s.lineHeight ?? 1.3),
         color: parseHexColor(s.color ?? '#1F1D1A', '#1F1D1A')!.color,
-        align: s.textAlign ?? 'left',
+        align: alignPref,
         padding: Number(s.padding ?? 4),
         opacity,
+        ctx: { elementId: el.id },
       });
+      if (res.hasRtl) hasRtlText = true;
+      if (res.overflowed) {
+        warnings.push({
+          code: 'text_overflow',
+          severity: 'error',
+          elementId: el.id,
+          message: `Cover element "${el.name || el.zone}" text overflows its bounding box.`,
+        });
+      }
     }
   }
 
@@ -1007,11 +1045,12 @@ export async function generateCoverPdf(input: {
       borderWidth: 0.7,
       borderDashArray: [4, 3],
     });
+    const monoFont = await unicodeFonts.getFont('mono');
     page.drawText('KDP BARCODE ZONE (2.0" x 1.2")', {
       x: bc.x + 10,
       y: geometry.fullHeightPt - bc.y - bc.height / 2,
       size: 7.5,
-      font: fonts.mono,
+      font: monoFont,
       color: rgb(0.3, 0.3, 0.3),
     });
   }
@@ -1039,6 +1078,11 @@ export async function generateCoverPdf(input: {
     }
   }
 
+  // Block export explicitly if ANY character cannot be rendered by embedded Unicode fonts
+  if (unicodeFonts.unsupportedGlyphs.length > 0) {
+    throw new PdfUnsupportedTextError(unicodeFonts.unsupportedGlyphs);
+  }
+
   const pdfBytes = await doc.save();
   return {
     pdfBytes,
@@ -1049,6 +1093,8 @@ export async function generateCoverPdf(input: {
     heightIn: geometry.fullHeightIn,
     embeddedImageCount,
     skippedImageCount,
+    embeddedFonts: Array.from(unicodeFonts.embedded.keys()),
+    hasRtlText,
     rulesetVersion: KDP_RULESET_METADATA.version,
     warnings,
     geometry,

@@ -1,14 +1,14 @@
 // server.ts
 import express2 from "express";
-import path from "path";
-import fs from "fs";
-import { fileURLToPath } from "url";
+import path2 from "path";
+import fs2 from "fs";
+import { fileURLToPath as fileURLToPath2 } from "url";
 
 // server/app.ts
-import crypto2 from "node:crypto";
+import crypto3 from "node:crypto";
 import express from "express";
 import { rateLimit } from "express-rate-limit";
-import { z as z5 } from "zod";
+import { z as z7 } from "zod";
 
 // server/config.ts
 import "dotenv/config";
@@ -1231,10 +1231,10 @@ function convertWriterContentToPageElements(content, trimSize, marginIn = 0.625)
   const maxY = pt(pageH - marginIn);
   const elements = [];
   let cursorY = pt(marginIn);
-  let z6 = 0;
+  let z8 = 0;
   elements.push({
     element_type: "heading",
-    z_index: z6++,
+    z_index: z8++,
     x: startX,
     y: cursorY,
     width: usableW,
@@ -1255,7 +1255,7 @@ function convertWriterContentToPageElements(content, trimSize, marginIn = 0.625)
     const yPos = Math.min(cursorY, Math.max(pt(marginIn), maxY - height));
     elements.push({
       element_type: BLOCK_TYPE_TO_ELEMENT[block.type],
-      z_index: z6++,
+      z_index: z8++,
       x: startX,
       y: yPos,
       width: usableW,
@@ -1280,7 +1280,7 @@ function convertWriterContentToPageElements(content, trimSize, marginIn = 0.625)
     const yPos = Math.min(cursorY, Math.max(pt(marginIn), maxY - height));
     elements.push({
       element_type: "answer_area",
-      z_index: z6++,
+      z_index: z8++,
       x: startX,
       y: yPos,
       width: usableW,
@@ -2141,6 +2141,615 @@ function validatePageLayout(input) {
   };
 }
 
+// shared/coverSchemas.ts
+import { z as z5 } from "zod";
+var COVER_ZONES = ["front", "spine", "back", "spread"];
+var COVER_ELEMENT_TYPES = ["heading", "text", "image", "shape"];
+var coverBackgroundSchema = z5.object({
+  front: z5.string().max(40).default("#FAF7F1"),
+  spine: z5.string().max(40).default("#1F1D1A"),
+  back: z5.string().max(40).default("#FAF7F1")
+}).strict();
+var coverElementSchema = z5.object({
+  id: z5.string().min(1).max(120),
+  zone: z5.enum(COVER_ZONES).default("front"),
+  element_type: z5.enum(COVER_ELEMENT_TYPES),
+  name: z5.string().trim().max(120).default(""),
+  z_index: z5.number().int().min(-100).max(1e3).default(0),
+  x: z5.number().finite().min(-5e3).max(1e4),
+  y: z5.number().finite().min(-5e3).max(1e4),
+  width: z5.number().finite().min(4).max(1e4),
+  height: z5.number().finite().min(4).max(1e4),
+  rotation: z5.number().finite().min(-360).max(360).default(0),
+  content: z5.record(z5.string(), z5.unknown()).default({}),
+  style: pageElementStyleSchema.default({}),
+  locked: z5.boolean().default(false),
+  visible: z5.boolean().default(true),
+  illustration_id: z5.string().uuid().nullable().optional(),
+  provenance: z5.enum(["human_created", "human_edited", "ai_assisted", "ai_generated"]).default("human_created")
+}).strict();
+var coverSaveSchema = z5.object({
+  expected_revision: z5.number().int().min(1).nullable().optional(),
+  title: z5.string().trim().min(1).max(160).optional(),
+  finish: z5.enum(["matte", "glossy"]).optional(),
+  background_spec: coverBackgroundSchema.optional(),
+  elements: z5.array(coverElementSchema).max(120).optional(),
+  page_count_override: z5.number().int().min(24).max(828).nullable().optional(),
+  include_barcode_zone: z5.boolean().optional()
+}).strict();
+var coverVersionCreateSchema = z5.object({
+  label: z5.string().trim().min(1, "Version label is required").max(140),
+  summary: z5.string().trim().max(800).optional().default(""),
+  version_kind: z5.enum(["manual", "auto_recovery", "restored"]).optional().default("manual")
+}).strict();
+var pdfExportRequestSchema = z5.object({
+  export_type: z5.enum(["interior_pdf", "cover_pdf"]),
+  include_proof_guides: z5.boolean().optional().default(false),
+  page_count_override: z5.number().int().min(24).max(828).nullable().optional(),
+  allow_warnings: z5.boolean().optional().default(true)
+}).strict();
+function computeCoverWrapGeometry(spec, pageCountOverride) {
+  const effectivePages = typeof pageCountOverride === "number" && Number.isFinite(pageCountOverride) && pageCountOverride >= 24 ? Math.floor(pageCountOverride) : Math.max(24, Math.floor(spec.target_page_count || 80));
+  const kdp = evaluateKdpSpecs({
+    ...spec,
+    target_page_count: effectivePages
+  });
+  const trimWidthIn = kdp.trim?.widthIn ?? 8.5;
+  const trimHeightIn = kdp.trim?.heightIn ?? 11;
+  const edgeAllowanceIn = kdp.isPrint ? kdp.coverEdgeAllowanceIn : KDP_CONSTANTS.paperbackBleedIn;
+  const hingeWidthIn = kdp.isPrint ? kdp.hingeWidthIn : 0;
+  const spineWidthIn = kdp.isPrint ? kdp.spineWidthIn : 0;
+  const fullWidthIn = kdp.isPrint ? kdp.coverFullWidthIn : trimWidthIn * 2 + edgeAllowanceIn * 2;
+  const fullHeightIn = kdp.isPrint ? kdp.coverFullHeightIn : trimHeightIn + edgeAllowanceIn * 2;
+  const edgeAllowancePt = inToPt(edgeAllowanceIn);
+  const hingeWidthPt = inToPt(hingeWidthIn);
+  const spineWidthPt = inToPt(spineWidthIn);
+  const trimWidthPt = inToPt(trimWidthIn);
+  const trimHeightPt = inToPt(trimHeightIn);
+  const fullWidthPt = roundPt(edgeAllowancePt * 2 + trimWidthPt * 2 + hingeWidthPt * 2 + spineWidthPt);
+  const fullHeightPt = roundPt(edgeAllowancePt * 2 + trimHeightPt);
+  const safeMarginPt = inToPt(kdp.isHardcoverEstimate ? 0.5 : 0.25);
+  const backX = edgeAllowancePt;
+  const leftHingeX = roundPt(backX + trimWidthPt);
+  const spineX = roundPt(leftHingeX + hingeWidthPt);
+  const rightHingeX = roundPt(spineX + spineWidthPt);
+  const frontX = roundPt(rightHingeX + hingeWidthPt);
+  const barcodeW = inToPt(KDP_CONSTANTS.barcodeWidthIn);
+  const barcodeH = inToPt(KDP_CONSTANTS.barcodeHeightIn);
+  const barcodeMargin = inToPt(0.25);
+  return {
+    rulesetVersion: KDP_RULESET_METADATA.version,
+    verifiedDate: KDP_RULESET_METADATA.verifiedDate,
+    sourceUrls: KDP_RULESET_METADATA.sourceUrls,
+    bookFormat: spec.book_format,
+    pageCountUsed: effectivePages,
+    isHardcoverEstimate: kdp.isHardcoverEstimate,
+    trimWidthIn,
+    trimHeightIn,
+    edgeAllowanceIn,
+    hingeWidthIn,
+    spineWidthIn,
+    spineWidthMm: kdp.spineWidthMm,
+    fullWidthIn,
+    fullHeightIn,
+    fullWidthMm: kdp.coverFullWidthMm,
+    fullHeightMm: kdp.coverFullHeightMm,
+    fullWidthPt,
+    fullHeightPt,
+    edgeAllowancePt,
+    hingeWidthPt,
+    spineWidthPt,
+    trimWidthPt,
+    trimHeightPt,
+    safeMarginPt,
+    spineTextAllowed: kdp.spineTextAllowed,
+    spineTextMinPages: kdp.spineTextMinPages,
+    backRectPt: { x: backX, y: edgeAllowancePt, width: trimWidthPt, height: trimHeightPt },
+    leftHingeRectPt: { x: leftHingeX, y: edgeAllowancePt, width: hingeWidthPt, height: trimHeightPt },
+    spineRectPt: { x: spineX, y: edgeAllowancePt, width: spineWidthPt, height: trimHeightPt },
+    rightHingeRectPt: { x: rightHingeX, y: edgeAllowancePt, width: hingeWidthPt, height: trimHeightPt },
+    frontRectPt: { x: frontX, y: edgeAllowancePt, width: trimWidthPt, height: trimHeightPt },
+    barcodeSafeRectPt: {
+      x: roundPt(backX + trimWidthPt - barcodeMargin - barcodeW),
+      y: roundPt(edgeAllowancePt + trimHeightPt - barcodeMargin - barcodeH),
+      width: barcodeW,
+      height: barcodeH
+    }
+  };
+}
+function rectsOverlap(a, b) {
+  return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+}
+function validateCoverDesign(input) {
+  const effectivePages = typeof input.pageCountOverride === "number" && input.pageCountOverride >= 24 ? Math.floor(input.pageCountOverride) : input.spec.target_page_count;
+  const kdp = evaluateKdpSpecs({ ...input.spec, target_page_count: effectivePages });
+  const geom = computeCoverWrapGeometry(input.spec, effectivePages);
+  const issues = [];
+  if (input.spec.book_format === "ebook") {
+    issues.push({
+      id: "cover_ebook_note",
+      severity: "warning",
+      category: "kdp_spec",
+      label: "eBook format selected",
+      message: "Wraparound print covers apply to Paperback and Hardcover titles. Switch format to print to verify spine dimensions."
+    });
+  }
+  for (const err of kdp.errors) {
+    issues.push({
+      id: `kdp_${err.id}`,
+      severity: "error",
+      category: "kdp_spec",
+      label: `Book spec: ${err.label}`,
+      message: err.message
+    });
+  }
+  if (geom.isHardcoverEstimate) {
+    issues.push({
+      id: "hardcover_est",
+      severity: "warning",
+      category: "hardcover_template",
+      label: "Hardcover wraparound estimate",
+      message: 'Hardcover spine allowance (+0.189"), wrap (0.591"), and hinge (0.394") are estimates. Always cross-check against https://kdp.amazon.com/cover-templates before uploading.'
+    });
+  }
+  for (const el of input.elements) {
+    if (!el.visible) continue;
+    const label = el.name || el.element_type;
+    const rect = { x: el.x, y: el.y, width: el.width, height: el.height };
+    if (el.zone === "spine" && (el.element_type === "text" || el.element_type === "heading")) {
+      const txt = String(el.content?.text ?? "").trim();
+      if (txt.length > 0 && !geom.spineTextAllowed) {
+        issues.push({
+          id: `spine_min_${el.id}`,
+          elementId: el.id,
+          severity: "error",
+          category: "spine_text",
+          label: `Spine text not allowed (${geom.pageCountUsed} pp)`,
+          message: `KDP prohibits spine text under ${geom.spineTextMinPages} pages for ${geom.bookFormat}. Clear or hide "${label}".`
+        });
+      }
+    }
+    if (el.x < -1.5 || el.y < -1.5 || el.x + el.width > geom.fullWidthPt + 1.5 || el.y + el.height > geom.fullHeightPt + 1.5) {
+      issues.push({
+        id: `bleed_${el.id}`,
+        elementId: el.id,
+        severity: "error",
+        category: "bleed_bounds",
+        label: `Outside cover PDF: ${label}`,
+        message: `"${label}" extends past the full wraparound PDF boundary (${geom.fullWidthIn}" \xD7 ${geom.fullHeightIn}").`
+      });
+    }
+    if (input.includeBarcodeZone && el.element_type !== "shape" && rectsOverlap(rect, geom.barcodeSafeRectPt)) {
+      issues.push({
+        id: `barcode_${el.id}`,
+        elementId: el.id,
+        severity: el.element_type === "image" ? "warning" : "error",
+        category: "barcode_zone",
+        label: `Overlaps barcode zone: ${label}`,
+        message: `"${label}" overlaps the KDP 2.0" \xD7 1.2" barcode safety box on the lower-right back cover.`
+      });
+    }
+    if ((el.element_type === "text" || el.element_type === "heading") && el.zone === "front") {
+      const fr = geom.frontRectPt;
+      const m = geom.safeMarginPt;
+      if (el.x < fr.x + m - 1 || el.x + el.width > fr.x + fr.width - m + 1 || el.y < fr.y + m - 1 || el.y + el.height > fr.y + fr.height - m + 1) {
+        issues.push({
+          id: `safe_front_${el.id}`,
+          elementId: el.id,
+          severity: "warning",
+          category: "safe_zone",
+          label: `Near front trim/fold edge: ${label}`,
+          message: `Keep "${label}" inside the front cover safe margin to prevent clipping or hinge bending.`
+        });
+      }
+    }
+    if ((el.element_type === "text" || el.element_type === "heading") && el.zone === "back") {
+      const br = geom.backRectPt;
+      const m = geom.safeMarginPt;
+      if (el.x < br.x + m - 1 || el.x + el.width > br.x + br.width - m + 1 || el.y < br.y + m - 1 || el.y + el.height > br.y + br.height - m + 1) {
+        issues.push({
+          id: `safe_back_${el.id}`,
+          elementId: el.id,
+          severity: "warning",
+          category: "safe_zone",
+          label: `Near back trim/fold edge: ${label}`,
+          message: `Keep "${label}" inside the back cover safe margin.`
+        });
+      }
+    }
+    if (el.zone !== "spine" && (el.element_type === "text" || el.element_type === "heading")) {
+      const ov = detectTextOverflow({
+        element_type: el.element_type,
+        width: el.width,
+        height: el.height,
+        content: el.content,
+        style: el.style
+      });
+      if (ov.overflows) {
+        issues.push({
+          id: `ovf_${el.id}`,
+          elementId: el.id,
+          severity: "error",
+          category: "text_overflow",
+          label: `Text overflow risk: ${label}`,
+          message: `"${label}" needs ~${ov.estimatedHeightPt} pt vertically (box is ${ov.availableHeightPt} pt).`
+        });
+      }
+    }
+    if (el.element_type === "image") {
+      const natW = Number(el.content?.natural_width_px ?? 0);
+      const natH = Number(el.content?.natural_height_px ?? 0);
+      const wIn = Math.max(0.1, el.width / PT_PER_INCH);
+      const hIn = Math.max(0.1, el.height / PT_PER_INCH);
+      if (natW > 0 && natH > 0) {
+        const effDpi = Math.round(Math.min(natW / wIn, natH / hIn));
+        if (effDpi < KDP_CONSTANTS.minDpi) {
+          issues.push({
+            id: `dpi_${el.id}`,
+            elementId: el.id,
+            severity: effDpi < 150 ? "error" : "warning",
+            category: "image_resolution",
+            label: `Image resolution ~${effDpi} DPI: ${label}`,
+            message: `${natW}\xD7${natH} px at ${wIn.toFixed(2)}"\xD7${hIn.toFixed(2)}" yields ~${effDpi} DPI (KDP recommends 300 DPI).`
+          });
+        }
+      }
+    }
+  }
+  const errorCount = issues.filter((i) => i.severity === "error").length;
+  const warningCount = issues.filter((i) => i.severity === "warning").length;
+  const passedCount = errorCount === 0 && warningCount === 0 ? 1 : 0;
+  if (issues.length === 0) {
+    issues.push({
+      id: "cover_ok",
+      severity: "pass",
+      category: "kdp_spec",
+      label: "All checked KDP cover rules passed",
+      message: `No bleed, barcode, spine text, overflow, or resolution issues found under ${KDP_RULESET_METADATA.version}.`
+    });
+  }
+  return {
+    rulesetVersion: KDP_RULESET_METADATA.version,
+    verifiedDate: KDP_RULESET_METADATA.verifiedDate,
+    sourceUrls: KDP_RULESET_METADATA.sourceUrls,
+    disclaimer: "Internal cover checks do NOT replace the official Amazon KDP Cover Calculator & Print Previewer before publishing.",
+    status: errorCount > 0 ? "error" : warningCount > 0 ? "warning" : "pass",
+    errorCount,
+    warningCount,
+    passedCount,
+    issues,
+    checkedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+function createDefaultCoverElements(book, geom) {
+  const fr = geom.frontRectPt;
+  const br = geom.backRectPt;
+  const sr = geom.spineRectPt;
+  const pad = inToPt(0.5);
+  const elements = [
+    // Front Cover Elements
+    {
+      id: "front-title",
+      zone: "front",
+      element_type: "heading",
+      name: "Front Title",
+      z_index: 2,
+      x: roundPt(fr.x + pad),
+      y: roundPt(fr.y + inToPt(0.9)),
+      width: roundPt(fr.width - pad * 2),
+      height: inToPt(1.8),
+      rotation: 0,
+      content: { text: book.title || "My Children\u2019s Book" },
+      style: {
+        fontFamily: "Fraunces",
+        fontSize: 34,
+        fontWeight: "700",
+        color: "#1F1D1A",
+        textAlign: "center",
+        lineHeight: 1.15,
+        padding: 6
+      },
+      locked: false,
+      visible: true,
+      illustration_id: null,
+      provenance: "human_created"
+    },
+    {
+      id: "front-subtitle",
+      zone: "front",
+      element_type: "text",
+      name: "Front Subtitle",
+      z_index: 3,
+      x: roundPt(fr.x + pad),
+      y: roundPt(fr.y + inToPt(2.8)),
+      width: roundPt(fr.width - pad * 2),
+      height: inToPt(0.9),
+      rotation: 0,
+      content: { text: book.subtitle || "Fun, engaging activities for curious young minds" },
+      style: {
+        fontFamily: "Plus Jakarta Sans",
+        fontSize: 15,
+        fontStyle: "italic",
+        color: "#5C574E",
+        textAlign: "center",
+        lineHeight: 1.35,
+        padding: 4
+      },
+      locked: false,
+      visible: true,
+      illustration_id: null,
+      provenance: "human_created"
+    },
+    {
+      id: "front-art",
+      zone: "front",
+      element_type: "image",
+      name: "Front Cover Artwork",
+      z_index: 1,
+      x: roundPt(fr.x + fr.width / 2 - inToPt(2.1)),
+      y: roundPt(fr.y + inToPt(3.8)),
+      width: inToPt(4.2),
+      height: inToPt(Math.min(4.2, Math.max(2.2, geom.trimHeightIn - 5.2))),
+      rotation: 0,
+      content: { title: "Select cover artwork from Illustration Lab", preserve_aspect_ratio: true },
+      style: {
+        objectFit: "contain",
+        backgroundColor: "#F3EFE6",
+        borderWidth: 1,
+        borderStyle: "dashed",
+        borderColor: "#CFC8B8",
+        borderRadius: 10
+      },
+      locked: false,
+      visible: true,
+      illustration_id: null,
+      provenance: "human_created"
+    },
+    {
+      id: "front-author",
+      zone: "front",
+      element_type: "text",
+      name: "Front Author Line",
+      z_index: 4,
+      x: roundPt(fr.x + pad),
+      y: roundPt(fr.y + fr.height - inToPt(1)),
+      width: roundPt(fr.width - pad * 2),
+      height: inToPt(0.55),
+      rotation: 0,
+      content: { text: book.author_name || "Author Name" },
+      style: {
+        fontFamily: "Plus Jakarta Sans",
+        fontSize: 14,
+        fontWeight: "600",
+        color: "#1F1D1A",
+        textAlign: "center",
+        padding: 4
+      },
+      locked: false,
+      visible: true,
+      illustration_id: null,
+      provenance: "human_created"
+    },
+    // Back Cover Elements (kept clear of bottom-right barcode safe zone)
+    {
+      id: "back-blurb",
+      zone: "back",
+      element_type: "text",
+      name: "Back Cover Description",
+      z_index: 2,
+      x: roundPt(br.x + pad),
+      y: roundPt(br.y + inToPt(1.2)),
+      width: roundPt(br.width - pad * 2),
+      height: inToPt(3.2),
+      rotation: 0,
+      content: {
+        text: book.description || "Write an engaging back-cover summary introducing what young readers will learn, trace, explore, and enjoy inside this book."
+      },
+      style: {
+        fontFamily: "Plus Jakarta Sans",
+        fontSize: 12.5,
+        color: "#1F1D1A",
+        textAlign: "left",
+        lineHeight: 1.5,
+        padding: 8
+      },
+      locked: false,
+      visible: true,
+      illustration_id: null,
+      provenance: "human_created"
+    },
+    {
+      id: "back-imprint",
+      zone: "back",
+      element_type: "text",
+      name: "Back Imprint",
+      z_index: 3,
+      x: roundPt(br.x + pad),
+      y: roundPt(br.y + br.height - inToPt(1.1)),
+      width: roundPt(Math.max(120, br.width - pad * 2 - inToPt(2.3))),
+      height: inToPt(0.55),
+      rotation: 0,
+      content: { text: book.publisher_name || "MyBoo Publishing" },
+      style: {
+        fontFamily: "Plus Jakarta Sans",
+        fontSize: 11,
+        fontWeight: "600",
+        color: "#4A453D",
+        textAlign: "left",
+        padding: 4
+      },
+      locked: false,
+      visible: true,
+      illustration_id: null,
+      provenance: "human_created"
+    }
+  ];
+  elements.push({
+    id: "spine-title",
+    zone: "spine",
+    element_type: "text",
+    name: "Spine Title",
+    z_index: 5,
+    x: roundPt(sr.x + Math.max(0, sr.width / 2 - inToPt(0.1))),
+    y: roundPt(sr.y + inToPt(0.8)),
+    width: roundPt(Math.max(12, Math.min(sr.width, inToPt(0.35)))),
+    height: roundPt(Math.max(120, sr.height - inToPt(1.6))),
+    rotation: 0,
+    content: {
+      text: `${book.title || "Book Title"}${book.author_name ? `  \xB7  ${book.author_name}` : ""}`
+    },
+    style: {
+      fontFamily: "Plus Jakarta Sans",
+      fontSize: Math.max(6, Math.min(11, Math.floor((sr.width || 12) * 0.55))),
+      fontWeight: "600",
+      color: "#FAF7F1",
+      textAlign: "center"
+    },
+    locked: false,
+    visible: geom.spineTextAllowed,
+    illustration_id: null,
+    provenance: "human_created"
+  });
+  return elements;
+}
+
+// shared/qcSchemas.ts
+import { z as z6 } from "zod";
+var QC_SEVERITIES = ["error", "warning", "info"];
+var QC_FINDING_STATES = ["open", "reviewed", "dismissed", "resolved"];
+var QC_MODULES = [
+  "kdp_specs",
+  "research",
+  "plan",
+  "content",
+  "continuity",
+  "illustrations",
+  "layout",
+  "cover",
+  "typography_fonts"
+];
+var qcProfileBaseObjectSchema = z6.object({
+  profile_id: z6.string().trim().min(1).max(60).default("kdp_print_strict"),
+  profile_name: z6.string().trim().min(1).max(100).default("KDP Print Strict"),
+  require_approved_plan: z6.boolean().default(true),
+  require_cover_design: z6.boolean().default(true),
+  require_research_sources: z6.boolean().default(false),
+  min_image_dpi: z6.number().int().min(72).max(600).default(300),
+  critical_image_dpi: z6.number().int().min(50).max(300).default(150),
+  min_body_font_pt: z6.number().min(6).max(36).default(10),
+  block_on_warnings: z6.boolean().default(false),
+  check_age_appropriateness: z6.boolean().default(true),
+  check_character_consistency: z6.boolean().default(true),
+  check_layout_margins: z6.boolean().default(true),
+  check_international_fonts: z6.boolean().default(true),
+  allow_webp_images: z6.boolean().default(true),
+  warn_on_unused_assets: z6.boolean().default(true),
+  warn_on_unapproved_drafts: z6.boolean().default(true)
+}).strict();
+var qcProfileConfigSchema = qcProfileBaseObjectSchema.refine(
+  (cfg) => cfg.critical_image_dpi <= cfg.min_image_dpi,
+  {
+    message: "Critical DPI threshold cannot exceed minimum target DPI threshold.",
+    path: ["critical_image_dpi"]
+  }
+);
+var BUILT_IN_QC_PROFILES = {
+  kdp_print_strict: {
+    profile_id: "kdp_print_strict",
+    profile_name: "KDP Print Strict",
+    require_approved_plan: true,
+    require_cover_design: true,
+    require_research_sources: false,
+    min_image_dpi: 300,
+    critical_image_dpi: 150,
+    min_body_font_pt: 10,
+    block_on_warnings: false,
+    check_age_appropriateness: true,
+    check_character_consistency: true,
+    check_layout_margins: true,
+    check_international_fonts: true,
+    allow_webp_images: true,
+    warn_on_unused_assets: true,
+    warn_on_unapproved_drafts: true
+  },
+  draft_review: {
+    profile_id: "draft_review",
+    profile_name: "Draft Review (Relaxed)",
+    require_approved_plan: false,
+    require_cover_design: false,
+    require_research_sources: false,
+    min_image_dpi: 200,
+    critical_image_dpi: 100,
+    min_body_font_pt: 8,
+    block_on_warnings: false,
+    check_age_appropriateness: true,
+    check_character_consistency: true,
+    check_layout_margins: true,
+    check_international_fonts: true,
+    allow_webp_images: true,
+    warn_on_unused_assets: false,
+    warn_on_unapproved_drafts: false
+  },
+  educational_quality: {
+    profile_id: "educational_quality",
+    profile_name: "Educational Quality Focus",
+    require_approved_plan: true,
+    require_cover_design: true,
+    require_research_sources: true,
+    min_image_dpi: 300,
+    critical_image_dpi: 150,
+    min_body_font_pt: 11,
+    block_on_warnings: false,
+    check_age_appropriateness: true,
+    check_character_consistency: true,
+    check_layout_margins: true,
+    check_international_fonts: true,
+    allow_webp_images: false,
+    warn_on_unused_assets: true,
+    warn_on_unapproved_drafts: true
+  }
+};
+function resolveQcProfile(profileId) {
+  if (profileId && profileId in BUILT_IN_QC_PROFILES) {
+    return { ...BUILT_IN_QC_PROFILES[profileId] };
+  }
+  return { ...BUILT_IN_QC_PROFILES.kdp_print_strict };
+}
+var qcRunRequestSchema = z6.object({
+  profile_id: z6.string().trim().min(1).max(60).optional(),
+  profile_override: qcProfileBaseObjectSchema.partial().optional()
+}).strict();
+var qcFindingActionSchema = z6.object({
+  status: z6.enum(QC_FINDING_STATES),
+  reason: z6.string().trim().max(800).optional().default(""),
+  resolution_note: z6.string().trim().max(800).optional().default(""),
+  finding_title: z6.string().trim().max(240).optional(),
+  module: z6.enum(QC_MODULES).optional(),
+  severity: z6.enum(QC_SEVERITIES).optional()
+}).strict().superRefine((val, ctx) => {
+  if (val.status === "dismissed" && val.reason.trim().length < 5) {
+    ctx.addIssue({
+      code: z6.ZodIssueCode.custom,
+      message: "Provide a brief reason (at least 5 characters) when dismissing a finding.",
+      path: ["reason"]
+    });
+  }
+});
+var qcSuggestRequestSchema = z6.object({
+  finding_title: z6.string().trim().min(1).max(240),
+  finding_message: z6.string().trim().min(1).max(2e3),
+  module: z6.enum(QC_MODULES),
+  severity: z6.enum(QC_SEVERITIES),
+  context_excerpt: z6.string().trim().max(2e3).optional().default(""),
+  page_number: z6.number().int().min(1).max(2e3).nullable().optional(),
+  page_id: z6.string().max(120).nullable().optional(),
+  element_id: z6.string().max(120).nullable().optional()
+}).strict();
+var qcSuggestionReviewSchema = z6.object({
+  decision: z6.enum(["approved", "rejected", "applied"]),
+  note: z6.string().trim().max(800).optional().default("")
+}).strict();
+
 // server/providers.ts
 import { GoogleGenAI } from "@google/genai";
 var WriterProviderError = class extends Error {
@@ -2672,6 +3281,117 @@ function getImageProviderDescriptor() {
     configured,
     capabilities: getImageCapabilitiesForModel(cfg.aiImageProvider, cfg.aiImageModel)
   };
+}
+var QC_SUGGESTION_SCHEMA = {
+  type: "object",
+  properties: {
+    summary: { type: "string", description: "One-sentence summary of the proposed fix." },
+    suggestedText: {
+      type: "string",
+      description: "Optional revised children-friendly copy when applicable."
+    },
+    actionSteps: {
+      type: "array",
+      items: { type: "string" },
+      description: "2-4 concrete steps the editor can take to resolve the finding."
+    },
+    rationale: {
+      type: "string",
+      description: "Brief explanation of why this resolves the quality issue."
+    },
+    caution: {
+      type: "string",
+      description: "Honest note about what a human editor must still verify."
+    }
+  },
+  required: ["summary", "actionSteps", "rationale"]
+};
+var GeminiQcAdvisorAdapter = class {
+  constructor(apiKey, model, timeoutMs = 3e4) {
+    this.name = "gemini";
+    this.apiKey = apiKey;
+    this.model = model;
+    this.timeoutMs = timeoutMs;
+  }
+  isConfigured() {
+    return Boolean(this.apiKey && this.apiKey.trim().length > 0);
+  }
+  async suggestImprovement(input) {
+    if (!this.isConfigured()) {
+      throw new WriterProviderError(
+        "provider_not_configured",
+        "No server-side AI provider key (GEMINI_API_KEY) is configured for QC suggestions.",
+        503
+      );
+    }
+    const ai = new GoogleGenAI({
+      apiKey: this.apiKey,
+      httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+    });
+    const prompt = [
+      `Book: "${input.bookTitle}" (ages ${input.targetAgeGroup}, language: ${input.language})`,
+      `QC Module: ${input.module} | Severity: ${input.severity}`,
+      `Finding: ${input.findingTitle}`,
+      `Details: ${input.findingMessage}`,
+      ...input.contextExcerpt ? [`Excerpt: ${input.contextExcerpt}`] : [],
+      "",
+      "Provide a concise, practical improvement proposal for the human editor to review.",
+      "Do NOT fabricate facts, citations, or Amazon KDP rules. Never claim automated review replaces human judgment."
+    ].join("\n");
+    let timer;
+    try {
+      const timeoutPromise = new Promise((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error("Request timeout exceeded")), this.timeoutMs);
+      });
+      const interactionPromise = ai.interactions.create({
+        model: this.model,
+        input: prompt,
+        system_instruction: "You are a careful children\u2019s publishing QC editor. Output structured JSON proposing fixes that require explicit human approval before applying.",
+        store: false,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: QC_SUGGESTION_SCHEMA
+        }
+      });
+      const interaction = await Promise.race([interactionPromise, timeoutPromise]);
+      const rawText = (interaction.output_text ?? "").trim();
+      if (!rawText) {
+        throw new WriterProviderError(
+          "malformed_ai_response",
+          "The AI provider returned an empty QC suggestion.",
+          502
+        );
+      }
+      const parsed = JSON.parse(rawText);
+      const summary = typeof parsed.summary === "string" && parsed.summary.trim() ? parsed.summary.trim() : "Review the flagged finding and apply the suggested steps.";
+      const actionSteps = Array.isArray(parsed.actionSteps) ? parsed.actionSteps.filter((s) => typeof s === "string" && s.trim().length > 0).slice(0, 6) : [];
+      const rationale = typeof parsed.rationale === "string" ? parsed.rationale.trim() : "";
+      const suggestedText = typeof parsed.suggestedText === "string" && parsed.suggestedText.trim() ? parsed.suggestedText.trim() : void 0;
+      const caution = typeof parsed.caution === "string" && parsed.caution.trim() ? parsed.caution.trim() : "Verify this proposal manually before applying it to your manuscript or print layout.";
+      return {
+        proposal: {
+          summary,
+          suggestedText,
+          actionSteps: actionSteps.length > 0 ? actionSteps : ["Review the linked page or asset directly.", "Update content or layout and re-run QC."],
+          rationale: rationale || "Addresses the specific issue raised by the automated QC check.",
+          caution
+        },
+        provider: this.name,
+        model: this.model
+      };
+    } catch (err) {
+      if (err instanceof WriterProviderError) throw err;
+      const mapped = sanitizeProviderErrorMessage(err);
+      throw new WriterProviderError(mapped.code, mapped.message, mapped.statusCode);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+};
+function createConfiguredQcAdvisor() {
+  const cfg = getServerConfig();
+  return new GeminiQcAdvisorAdapter(cfg.geminiApiKey, cfg.aiTextModel, Math.min(cfg.aiRequestTimeoutMs, 3e4));
 }
 
 // shared/contentSafety.ts
@@ -3397,8 +4117,2203 @@ async function runIllustrationGeneration(input) {
   };
 }
 
+// shared/qcEngine.ts
+var MODULE_LABELS = {
+  kdp_specs: "KDP Print Specs",
+  research: "Research Lab",
+  plan: "Book Planner",
+  content: "Content & Safety",
+  continuity: "Character Continuity",
+  illustrations: "Illustrations & DPI",
+  layout: "Page Layout & Margins",
+  cover: "Cover Studio",
+  typography_fonts: "Unicode & Fonts"
+};
+function makeFingerprint(module, ruleId, scope = "book") {
+  return `${module}:${ruleId}:${scope}`.replace(/\s+/g, "_").slice(0, 220);
+}
+function normalizeTextForContent(draft) {
+  const c = draft.content;
+  if (!c || typeof c !== "object") return null;
+  const heading = typeof c.heading === "string" ? c.heading : draft.title ?? "";
+  const blocks = Array.isArray(c.blocks) ? c.blocks : [];
+  return {
+    heading,
+    blocks,
+    answer_key: typeof c.answer_key === "string" ? c.answer_key : "",
+    illustration_cue: typeof c.illustration_cue === "string" ? c.illustration_cue : "",
+    reading_level_note: typeof c.reading_level_note === "string" ? c.reading_level_note : "",
+    continuity_notes: typeof c.continuity_notes === "string" ? c.continuity_notes : ""
+  };
+}
+function parseMaxAge(group) {
+  const nums = (group ?? "").match(/\d+/g)?.map(Number) ?? [];
+  if (nums.length === 0) return 8;
+  return Math.max(...nums);
+}
+function hasHighNonLatinCharacters(text) {
+  return /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\u0590-\u05FF\u0400-\u04FF\u0370-\u03FF\u0900-\u097F]/.test(
+    text
+  );
+}
+function evaluateBookQuality(input) {
+  const profile = input.profile ?? BUILT_IN_QC_PROFILES.kdp_print_strict;
+  const research = input.research ?? [];
+  const plan = input.plan ?? null;
+  const characters = input.characters ?? [];
+  const visualRefs = input.visualRefs ?? [];
+  const drafts = input.drafts ?? [];
+  const illustrations = input.illustrations ?? [];
+  const pages = [...input.pages ?? []].sort((a, b) => a.page_number - b.page_number);
+  const cover = input.cover ?? null;
+  const stateMap = new Map((input.findingStates ?? []).map((s) => [s.fingerprint, s]));
+  const findings = [];
+  const passedByModule = /* @__PURE__ */ new Map();
+  const bumpPass = (m, n = 1) => {
+    passedByModule.set(m, (passedByModule.get(m) ?? 0) + n);
+  };
+  const pushFinding = (raw) => {
+    const saved = stateMap.get(raw.fingerprint);
+    const workflowState = saved?.status ?? "open";
+    const isResolvedOrDismissed = workflowState === "dismissed" || workflowState === "resolved";
+    const isBlocking = !isResolvedOrDismissed && (raw.severity === "error" || profile.block_on_warnings && raw.severity === "warning");
+    findings.push({
+      ...raw,
+      workflowState,
+      dismissReason: saved?.dismiss_reason || null,
+      resolutionNote: saved?.resolution_note || null,
+      reviewedAt: saved?.reviewed_at || null,
+      isBlocking
+    });
+  };
+  const specInput = {
+    book_format: input.book.book_format,
+    interior_type: input.book.interior_type,
+    paper_type: input.book.paper_type,
+    ink_type: input.book.ink_type,
+    trim_size: input.book.trim_size,
+    target_page_count: input.book.target_page_count,
+    bleed_config: input.book.bleed_config
+  };
+  const kdp = evaluateKdpSpecs(specInput);
+  bumpPass("kdp_specs", kdp.passedCount);
+  for (const err of kdp.errors) {
+    pushFinding({
+      fingerprint: makeFingerprint("kdp_specs", err.id),
+      ruleId: `kdp_${err.id}`,
+      module: "kdp_specs",
+      category: err.kind,
+      severity: "error",
+      title: `KDP Spec: ${err.label}`,
+      message: err.message,
+      remediation: "Update trim size, paper/ink type, format, or target page count in book specifications.",
+      sourceValidator: "shared/kdpSpecs.ts:evaluateKdpSpecs",
+      link: { navTarget: "pdf", label: "Review Specs & Export" },
+      requiresHumanReview: false
+    });
+  }
+  for (const warn of kdp.warnings) {
+    pushFinding({
+      fingerprint: makeFingerprint("kdp_specs", warn.id),
+      ruleId: `kdp_${warn.id}`,
+      module: "kdp_specs",
+      category: warn.kind,
+      severity: "warning",
+      title: `KDP Advisory: ${warn.label}`,
+      message: warn.message,
+      remediation: "Review this specification advisory against the official Amazon KDP guidelines before uploading.",
+      sourceValidator: "shared/kdpSpecs.ts:evaluateKdpSpecs",
+      link: { navTarget: "pdf", label: "Open PDF Production" },
+      requiresHumanReview: warn.id === "hardcover_verify"
+    });
+  }
+  if (!input.book.author_name?.trim() || !input.book.description?.trim()) {
+    pushFinding({
+      fingerprint: makeFingerprint("kdp_specs", "metadata_incomplete"),
+      ruleId: "metadata_incomplete",
+      module: "kdp_specs",
+      category: "metadata",
+      severity: "info",
+      title: "Book metadata is incomplete",
+      message: `Missing ${[!input.book.author_name?.trim() && "author name", !input.book.description?.trim() && "book description"].filter(Boolean).join(" and ")}.`,
+      remediation: "Complete author name and description for accurate PDF metadata and Cover Studio defaults.",
+      sourceValidator: "shared/qcEngine.ts:metadata",
+      link: { navTarget: "cover", label: "Open Cover Studio" },
+      requiresHumanReview: false
+    });
+  } else {
+    bumpPass("kdp_specs");
+  }
+  if (research.length === 0) {
+    pushFinding({
+      fingerprint: makeFingerprint("research", "no_research_records"),
+      ruleId: "no_research_records",
+      module: "research",
+      category: "provenance",
+      severity: profile.require_research_sources ? "error" : "info",
+      title: "No Research Lab records attached",
+      message: "This book has no saved research records or market notes. Add verified sources if the book contains factual or educational claims.",
+      remediation: "Capture source-backed notes or citations inside Research Lab.",
+      sourceValidator: "shared/qcEngine.ts:research",
+      link: { navTarget: "research", label: "Open Research Lab" },
+      requiresHumanReview: false
+    });
+  } else {
+    const unverifiedCount = research.filter((r) => {
+      const hasUrl = Boolean(r.source_url && r.source_url.trim());
+      const st = (r.verification_status ?? "").toLowerCase();
+      return !hasUrl || st === "unverified" || st === "estimate" || st === "ai_estimate";
+    }).length;
+    if (unverifiedCount > 0) {
+      pushFinding({
+        fingerprint: makeFingerprint("research", "unverified_sources"),
+        ruleId: "unverified_sources",
+        module: "research",
+        category: "citations",
+        severity: profile.require_research_sources ? "warning" : "info",
+        title: `${unverifiedCount} research record(s) lack verified citation URLs`,
+        message: `${unverifiedCount} of ${research.length} Research Lab record(s) are marked unverified/estimated or lack a source URL.`,
+        remediation: "Verify primary citations in Research Lab before publishing educational or factual claims.",
+        sourceValidator: "shared/qcEngine.ts:research",
+        link: { navTarget: "research", label: "Review Research Lab" },
+        requiresHumanReview: true,
+        metadata: { total: research.length, unverifiedCount }
+      });
+    } else {
+      bumpPass("research");
+    }
+  }
+  const planApproval = (plan?.approval_status ?? plan?.status ?? "").toLowerCase();
+  const isPlanApproved = planApproval === "approved";
+  const plannedPages = [];
+  if (plan?.sections && Array.isArray(plan.sections)) {
+    for (const s of plan.sections) {
+      if (Array.isArray(s.pages)) {
+        for (const p of s.pages) plannedPages.push(p);
+      }
+    }
+  }
+  if (!plan) {
+    pushFinding({
+      fingerprint: makeFingerprint("plan", "missing_plan"),
+      ruleId: "missing_plan",
+      module: "plan",
+      category: "planning",
+      severity: profile.require_approved_plan ? "error" : "warning",
+      title: "Book Plan has not been created",
+      message: "No structured Book Planner outline exists for this title.",
+      remediation: "Create and approve a structured book plan in Book Planner before final export.",
+      sourceValidator: "shared/qcEngine.ts:plan",
+      link: { navTarget: "planner", label: "Open Book Planner" },
+      requiresHumanReview: false
+    });
+  } else if (!isPlanApproved) {
+    pushFinding({
+      fingerprint: makeFingerprint("plan", "plan_not_approved"),
+      ruleId: "plan_not_approved",
+      module: "plan",
+      category: "approval_gate",
+      severity: profile.require_approved_plan ? "warning" : "info",
+      title: `Book Plan status is "${planApproval || "draft"}"`,
+      message: "The Book Planner outline has not been approved yet (or was invalidated by edits).",
+      remediation: "Review the outline and approve it in Book Planner so AI Writer and QC reflect the latest plan.",
+      sourceValidator: "shared/qcEngine.ts:plan",
+      link: { navTarget: "planner", label: "Approve Book Plan" },
+      requiresHumanReview: false
+    });
+  } else {
+    bumpPass("plan");
+  }
+  if (plannedPages.length > 0 && pages.length > 0 && pages.length < plannedPages.length) {
+    const missingCount = plannedPages.length - pages.length;
+    pushFinding({
+      fingerprint: makeFingerprint("plan", "planned_vs_designed_gap"),
+      ruleId: "planned_vs_designed_gap",
+      module: "plan",
+      category: "coverage",
+      severity: "warning",
+      title: `${missingCount} planned page(s) not yet created in Page Designer`,
+      message: `Book Planner outlines ${plannedPages.length} page(s), while Page Designer currently contains ${pages.length}.`,
+      remediation: "Create the remaining planned pages or reconcile the target outline in Book Planner.",
+      sourceValidator: "shared/qcEngine.ts:plan",
+      link: { navTarget: "designer", label: "Open Page Designer" },
+      requiresHumanReview: false,
+      metadata: { plannedCount: plannedPages.length, designedCount: pages.length }
+    });
+  } else if (plannedPages.length > 0 && pages.length >= plannedPages.length) {
+    bumpPass("plan");
+  }
+  if (input.book.book_format !== "ebook" && pages.length > 0 && pages.length !== input.book.target_page_count) {
+    pushFinding({
+      fingerprint: makeFingerprint("kdp_specs", "actual_vs_target_pages"),
+      ruleId: "actual_vs_target_pages",
+      module: "kdp_specs",
+      category: "page_count",
+      severity: "warning",
+      title: `Designed pages (${pages.length}) differ from target (${input.book.target_page_count})`,
+      message: `Cover spine width is currently derived from target page count (${input.book.target_page_count}), while Page Designer has ${pages.length} page(s).`,
+      remediation: "Synchronize your target page count with final designed pages before generating Cover & Interior PDFs.",
+      sourceValidator: "shared/qcEngine.ts:page_count",
+      link: { navTarget: "cover", label: "Verify Spine Width" },
+      requiresHumanReview: false
+    });
+  }
+  if (drafts.length === 0 && pages.length === 0) {
+    pushFinding({
+      fingerprint: makeFingerprint("content", "no_content"),
+      ruleId: "no_content",
+      module: "content",
+      category: "completeness",
+      severity: "error",
+      title: "Book contains no written drafts or designed pages",
+      message: "There is no manuscript or page content to validate or export.",
+      remediation: "Draft pages in AI Writer or create layouts inside Page Designer.",
+      sourceValidator: "shared/qcEngine.ts:content",
+      link: { navTarget: "writer", label: "Open AI Writer" },
+      requiresHumanReview: false
+    });
+  }
+  const allDraftTexts = drafts.map((d) => {
+    const nc = normalizeTextForContent(d);
+    if (!nc) return "";
+    return `${nc.heading} ${nc.blocks.map((b) => `${b.text ?? ""} ${(b.items ?? []).join(" ")}`).join(" ")}`.trim();
+  }).filter(Boolean);
+  drafts.forEach((draft, idx) => {
+    const content = normalizeTextForContent(draft);
+    if (!content) return;
+    const scope = draft.id || `p${draft.page_number ?? idx + 1}`;
+    const pageNum = draft.page_number ?? void 0;
+    if (profile.warn_on_unapproved_drafts && draft.status && draft.status !== "approved" && draft.status !== "accepted") {
+      pushFinding({
+        fingerprint: makeFingerprint("content", "unapproved_draft", scope),
+        ruleId: "unapproved_draft",
+        module: "content",
+        category: "approval",
+        severity: "warning",
+        title: `Draft not yet approved: ${draft.title || `Page ${pageNum ?? idx + 1}`}`,
+        message: `Writer draft status is "${draft.status}". Accept and review it before final print production.`,
+        remediation: "Review and approve this draft in AI Writer.",
+        sourceValidator: "shared/qcEngine.ts:content",
+        link: {
+          navTarget: "writer",
+          label: pageNum ? `Open Writer (p.${pageNum})` : "Open AI Writer",
+          draftId: draft.id,
+          pageNumber: pageNum ?? null,
+          pageId: draft.page_id ?? null
+        },
+        requiresHumanReview: true
+      });
+    }
+    if (profile.check_age_appropriateness) {
+      const safety = validateChildrenContent(content, {
+        targetAgeGroup: input.book.target_age_group || "4\u20138",
+        requiresAnswerKey: Boolean(draft.requires_answer_key),
+        learningObjectiveTitle: draft.learning_objective_title ?? void 0,
+        pagePurpose: draft.page_purpose ?? void 0,
+        activityType: draft.activity_type ?? void 0,
+        bookFormat: input.book.book_format,
+        interiorType: input.book.interior_type,
+        otherPagesText: allDraftTexts.filter((_, i) => i !== idx),
+        isAiGenerated: Boolean(draft.is_ai_generated)
+      });
+      bumpPass("content", safety.passedCount);
+      for (const sf of safety.findings) {
+        if (sf.severity === "pass") continue;
+        const mappedSeverity = sf.severity === "error" ? "error" : sf.id === "human_review_required" ? "info" : "warning";
+        pushFinding({
+          fingerprint: makeFingerprint("content", sf.id, scope),
+          ruleId: `content_${sf.id}`,
+          module: "content",
+          category: sf.category,
+          severity: mappedSeverity,
+          title: `${sf.label}${pageNum ? ` (p.${pageNum})` : ""}`,
+          message: sf.message,
+          remediation: sf.category === "safety" ? "Remove or rewrite flagged content immediately before continuing." : "Edit the wording or objective alignment in AI Writer.",
+          sourceValidator: "shared/contentSafety.ts:validateChildrenContent",
+          link: {
+            navTarget: "writer",
+            label: pageNum ? `Edit Draft (p.${pageNum})` : "Open AI Writer",
+            draftId: draft.id,
+            pageNumber: pageNum ?? null,
+            pageId: draft.page_id ?? null
+          },
+          requiresHumanReview: sf.category === "accuracy"
+        });
+      }
+    }
+  });
+  if (profile.check_character_consistency && characters.length > 0) {
+    const approvedRefNames = new Set(
+      visualRefs.filter((r) => {
+        const st = (r.approval_status ?? r.status ?? "").toLowerCase();
+        return st === "approved" || st === "accepted";
+      }).map((r) => (r.character_name ?? "").trim().toLowerCase()).filter(Boolean)
+    );
+    const missingRefChars = characters.filter(
+      (c) => c.name?.trim() && !approvedRefNames.has(c.name.trim().toLowerCase())
+    );
+    if (missingRefChars.length > 0) {
+      pushFinding({
+        fingerprint: makeFingerprint("continuity", "missing_character_refs"),
+        ruleId: "missing_character_refs",
+        module: "continuity",
+        category: "character_visual_consistency",
+        severity: "warning",
+        title: `${missingRefChars.length} character(s) lack an approved visual reference`,
+        message: `Characters without an approved reference image in Illustration Lab: ${missingRefChars.map((c) => c.name).slice(0, 6).join(", ")}.`,
+        remediation: "Generate or upload and approve a visual reference sheet for each recurring character.",
+        sourceValidator: "shared/qcEngine.ts:continuity",
+        link: { navTarget: "illustrations", label: "Open Illustration Lab" },
+        requiresHumanReview: true,
+        metadata: { missingCharacters: missingRefChars.map((c) => c.name) }
+      });
+    } else {
+      bumpPass("continuity");
+    }
+  } else if (characters.length === 0) {
+    bumpPass("continuity");
+  }
+  const usedIllustrationIds = /* @__PURE__ */ new Set();
+  for (const p of pages) {
+    for (const el of p.elements) {
+      if (el.visible && el.element_type === "image" && el.illustration_id) {
+        usedIllustrationIds.add(el.illustration_id);
+      }
+    }
+  }
+  if (cover) {
+    for (const el of cover.elements) {
+      if (el.visible && el.element_type === "image" && el.illustration_id) {
+        usedIllustrationIds.add(el.illustration_id);
+      }
+    }
+  }
+  const hashCounts = /* @__PURE__ */ new Map();
+  for (const ill of illustrations) {
+    if (ill.sha256_hash) {
+      hashCounts.set(ill.sha256_hash, (hashCounts.get(ill.sha256_hash) ?? 0) + 1);
+    }
+  }
+  for (const ill of illustrations) {
+    const scope = ill.id;
+    const isUsed = usedIllustrationIds.has(ill.id);
+    const label = ill.title || "Untitled Illustration";
+    const approval = (ill.approval_status ?? ill.status ?? "").toLowerCase();
+    if (approval && approval !== "approved" && approval !== "accepted" && isUsed) {
+      pushFinding({
+        fingerprint: makeFingerprint("illustrations", "used_unapproved_asset", scope),
+        ruleId: "used_unapproved_asset",
+        module: "illustrations",
+        category: "approval",
+        severity: "warning",
+        title: `Placed illustration is not approved: ${label}`,
+        message: `Asset "${label}" is placed in a page or cover while its status is "${approval}".`,
+        remediation: "Inspect and approve the artwork in Illustration Lab.",
+        sourceValidator: "shared/qcEngine.ts:illustrations",
+        link: {
+          navTarget: "illustrations",
+          label: "Review Asset",
+          illustrationId: ill.id,
+          pageId: ill.page_id ?? null,
+          pageNumber: ill.page_number ?? null
+        },
+        requiresHumanReview: true
+      });
+    }
+    if (!profile.allow_webp_images && ill.mime_type === "image/webp" && isUsed) {
+      pushFinding({
+        fingerprint: makeFingerprint("illustrations", "webp_disallowed_by_profile", scope),
+        ruleId: "webp_disallowed_by_profile",
+        module: "illustrations",
+        category: "format",
+        severity: "warning",
+        title: `WebP asset used under strict profile: ${label}`,
+        message: `"${label}" is WebP; your active validation profile prefers lossless PNG or high-quality JPEG for print masters.`,
+        remediation: "Convert or replace this asset with PNG or JPEG before final PDF generation.",
+        sourceValidator: "shared/qcEngine.ts:illustrations",
+        link: { navTarget: "illustrations", label: "Open Illustration Lab", illustrationId: ill.id },
+        requiresHumanReview: false
+      });
+    }
+    if (profile.warn_on_unused_assets && approval === "approved" && !isUsed) {
+      pushFinding({
+        fingerprint: makeFingerprint("illustrations", "unused_approved_asset", scope),
+        ruleId: "unused_approved_asset",
+        module: "illustrations",
+        category: "usage",
+        severity: "info",
+        title: `Approved illustration not yet placed: ${label}`,
+        message: `"${label}" is approved in Illustration Lab but is not placed on any page or cover.`,
+        remediation: "Place it in Page Designer / Cover Studio or archive it if no longer needed.",
+        sourceValidator: "shared/qcEngine.ts:illustrations",
+        link: { navTarget: "illustrations", label: "Open Illustration Lab", illustrationId: ill.id },
+        requiresHumanReview: false
+      });
+    }
+    const otherHashes = ill.sha256_hash && (hashCounts.get(ill.sha256_hash) ?? 0) > 1 ? [ill.sha256_hash] : [];
+    const imgReport = validateIllustrationAsset({
+      mimeType: ill.mime_type || "image/png",
+      widthPx: ill.width_px ?? null,
+      heightPx: ill.height_px ?? null,
+      fileSizeBytes: ill.file_size_bytes ?? 1,
+      sha256Hash: ill.sha256_hash ?? null,
+      existingHashesInBook: otherHashes,
+      placementMode: ill.placement_mode ?? "half_page",
+      trimSize: input.book.trim_size,
+      interiorType: input.book.interior_type,
+      hasCharacterRef: Boolean(ill.has_character_ref),
+      hasStyleProfile: Boolean(ill.has_style_profile),
+      isAiGenerated: Boolean(ill.is_ai_generated)
+    });
+    bumpPass("illustrations", imgReport.passedCount);
+    for (const f of imgReport.findings) {
+      if (f.severity === "pass") continue;
+      let sev = f.severity === "error" ? "error" : f.kind === "human_review" ? "info" : "warning";
+      if (f.category === "resolution" && imgReport.estimatedPrintDpi !== null) {
+        if (imgReport.estimatedPrintDpi < profile.critical_image_dpi && isUsed) {
+          sev = "error";
+        } else if (imgReport.estimatedPrintDpi < profile.min_image_dpi) {
+          sev = "warning";
+        } else {
+          bumpPass("illustrations");
+          continue;
+        }
+      }
+      pushFinding({
+        fingerprint: makeFingerprint("illustrations", f.id, scope),
+        ruleId: `img_${f.id}`,
+        module: "illustrations",
+        category: f.category,
+        severity: sev,
+        title: `${f.label}: ${label}`,
+        message: f.message,
+        remediation: f.category === "resolution" ? `Upload or generate artwork at \u2265${profile.min_image_dpi} DPI for its placement size.` : "Review this asset inside Illustration Lab.",
+        sourceValidator: "shared/illustrationQc.ts:validateIllustrationAsset",
+        link: {
+          navTarget: "illustrations",
+          label: "Inspect Asset",
+          illustrationId: ill.id,
+          pageId: ill.page_id ?? null,
+          pageNumber: ill.page_number ?? null
+        },
+        requiresHumanReview: f.kind === "human_review",
+        metadata: {
+          estimatedPrintDpi: imgReport.estimatedPrintDpi,
+          isUsed
+        }
+      });
+    }
+  }
+  const seenPageNumbers = /* @__PURE__ */ new Set();
+  const duplicatePageNumbers = /* @__PURE__ */ new Set();
+  for (const p of pages) {
+    if (seenPageNumbers.has(p.page_number)) duplicatePageNumbers.add(p.page_number);
+    seenPageNumbers.add(p.page_number);
+  }
+  if (duplicatePageNumbers.size > 0) {
+    pushFinding({
+      fingerprint: makeFingerprint("layout", "duplicate_page_numbers"),
+      ruleId: "duplicate_page_numbers",
+      module: "layout",
+      category: "sequence",
+      severity: "error",
+      title: "Duplicate page numbers detected",
+      message: `Duplicate page number(s): ${[...duplicatePageNumbers].sort((a, b) => a - b).join(", ")}.`,
+      remediation: "Reorder pages in Page Designer to restore a clean 1\u2026N sequence.",
+      sourceValidator: "shared/qcEngine.ts:layout",
+      link: { navTarget: "designer", label: "Fix Page Order" },
+      requiresHumanReview: false
+    });
+  }
+  if (pages.length > 0) {
+    const gaps = [];
+    for (let i = 1; i <= pages[pages.length - 1].page_number; i += 1) {
+      if (!seenPageNumbers.has(i)) gaps.push(i);
+    }
+    if (gaps.length > 0) {
+      pushFinding({
+        fingerprint: makeFingerprint("layout", "page_number_gaps"),
+        ruleId: "page_number_gaps",
+        module: "layout",
+        category: "sequence",
+        severity: "warning",
+        title: `Missing page number(s) in sequence`,
+        message: `Gap(s) found at page number(s): ${gaps.slice(0, 10).join(", ")}${gaps.length > 10 ? "\u2026" : ""}.`,
+        remediation: "Add missing pages or reorder pages sequentially in Page Designer.",
+        sourceValidator: "shared/qcEngine.ts:layout",
+        link: { navTarget: "designer", label: "Open Page Designer" },
+        requiresHumanReview: false
+      });
+    } else if (duplicatePageNumbers.size === 0) {
+      bumpPass("layout");
+    }
+  }
+  const maxAge = parseMaxAge(input.book.target_age_group);
+  const effectiveMinFont = maxAge <= 5 ? Math.max(profile.min_body_font_pt, 12) : profile.min_body_font_pt;
+  const textSamplesForUnicode = [];
+  for (const page of pages) {
+    const visibleElements = page.elements.filter((el) => el.visible);
+    if (visibleElements.length === 0) {
+      pushFinding({
+        fingerprint: makeFingerprint("layout", "empty_page", page.id),
+        ruleId: "empty_page",
+        module: "layout",
+        category: "completeness",
+        severity: "warning",
+        title: `Page ${page.page_number} has no visible elements`,
+        message: `"${page.title}" contains zero visible layout elements and will export as a blank sheet.`,
+        remediation: "Add content in Page Designer or verify this blank page is intentional.",
+        sourceValidator: "shared/qcEngine.ts:layout",
+        link: {
+          navTarget: "designer",
+          label: `Open Page ${page.page_number}`,
+          pageId: page.id,
+          pageNumber: page.page_number
+        },
+        requiresHumanReview: false
+      });
+    }
+    if (profile.check_layout_margins) {
+      const report = validatePageLayout({
+        spec: specInput,
+        pageNumber: page.page_number,
+        bleedOverride: page.bleed_enabled,
+        storedWidthPt: page.page_width_pt,
+        storedHeightPt: page.page_height_pt,
+        elements: page.elements
+      });
+      bumpPass("layout", report.passedCount);
+      for (const issue of report.issues) {
+        if (issue.severity === "pass") continue;
+        if (issue.category === "kdp_spec") continue;
+        pushFinding({
+          fingerprint: makeFingerprint("layout", issue.id, page.id),
+          ruleId: `layout_${issue.category}`,
+          module: "layout",
+          category: issue.category,
+          severity: issue.severity === "error" ? "error" : "warning",
+          title: `p.${page.page_number}: ${issue.label}`,
+          message: issue.message,
+          remediation: issue.category === "text_overflow" ? "Resize the text box, reduce font size, or tighten the text copy." : issue.category === "image_resolution" ? "Scale the image smaller or replace with a 300+ DPI image." : "Move the element inside the safe print margin and away from the binding gutter.",
+          sourceValidator: "shared/pageDesignerSchemas.ts:validatePageLayout",
+          link: {
+            navTarget: "designer",
+            label: `Fix on Page ${page.page_number}`,
+            pageId: page.id,
+            pageNumber: page.page_number,
+            elementId: issue.elementId ?? null
+          },
+          requiresHumanReview: false
+        });
+      }
+    }
+    for (const el of visibleElements) {
+      const plainText = extractElementPlainText(el);
+      if (plainText.trim()) {
+        textSamplesForUnicode.push({
+          text: plainText,
+          pageNumber: page.page_number,
+          elementId: el.id
+        });
+      }
+      if ((el.element_type === "text" || el.element_type === "instruction") && plainText.trim().length >= 8) {
+        const fontSize = Number(el.style?.fontSize ?? 12);
+        if (fontSize < effectiveMinFont) {
+          pushFinding({
+            fingerprint: makeFingerprint("layout", "small_font_readability", `${page.id}:${el.id}`),
+            ruleId: "small_font_readability",
+            module: "layout",
+            category: "readability",
+            severity: "warning",
+            title: `p.${page.page_number}: Small font (${fontSize} pt) in ${el.name || el.element_type}`,
+            message: `Font size ${fontSize} pt is below the recommended minimum (${effectiveMinFont} pt) for ages ${input.book.target_age_group || "4\u20138"}.`,
+            remediation: `Increase body text size to at least ${effectiveMinFont} pt for young readers.`,
+            sourceValidator: "shared/qcEngine.ts:readability",
+            link: {
+              navTarget: "designer",
+              label: `Edit on Page ${page.page_number}`,
+              pageId: page.id,
+              pageNumber: page.page_number,
+              elementId: el.id
+            },
+            requiresHumanReview: false
+          });
+        }
+      }
+    }
+  }
+  if (!cover && input.book.book_format !== "ebook") {
+    pushFinding({
+      fingerprint: makeFingerprint("cover", "missing_cover"),
+      ruleId: "missing_cover",
+      module: "cover",
+      category: "completeness",
+      severity: profile.require_cover_design ? "error" : "warning",
+      title: "Wraparound cover has not been created",
+      message: "Print editions require a wraparound front/spine/back cover PDF matching the exact page count and trim size.",
+      remediation: "Open Cover Studio to design and save your wraparound cover.",
+      sourceValidator: "shared/qcEngine.ts:cover",
+      link: { navTarget: "cover", label: "Open Cover Studio" },
+      requiresHumanReview: false
+    });
+  } else if (cover) {
+    const geom = computeCoverWrapGeometry(specInput, cover.page_count_override);
+    const coverReport = validateCoverDesign({
+      spec: specInput,
+      elements: cover.elements,
+      includeBarcodeZone: cover.include_barcode_zone !== false,
+      pageCountOverride: cover.page_count_override
+    });
+    bumpPass("cover", coverReport.passedCount);
+    for (const issue of coverReport.issues) {
+      if (issue.severity === "pass") continue;
+      if (issue.category === "kdp_spec" && issue.id.startsWith("kdp_")) continue;
+      pushFinding({
+        fingerprint: makeFingerprint("cover", issue.id),
+        ruleId: `cover_${issue.category}`,
+        module: "cover",
+        category: issue.category,
+        severity: issue.severity === "error" ? "error" : "warning",
+        title: `Cover: ${issue.label}`,
+        message: issue.message,
+        remediation: issue.category === "barcode_zone" ? 'Move text or imagery clear of the 2.0" \xD7 1.2" back-cover barcode zone.' : issue.category === "spine_text" ? `Hide spine text until the book reaches at least ${geom.spineTextMinPages} pages.` : "Adjust the element inside Cover Studio.",
+        sourceValidator: "shared/coverSchemas.ts:validateCoverDesign",
+        link: {
+          navTarget: "cover",
+          label: "Open Cover Studio",
+          elementId: issue.elementId ?? null
+        },
+        requiresHumanReview: issue.category === "hardcover_template"
+      });
+    }
+    for (const el of cover.elements) {
+      if (!el.visible) continue;
+      const t = String(el.content?.text ?? "").trim();
+      if (t) {
+        textSamplesForUnicode.push({ text: t, elementId: `cover:${el.id}` });
+      }
+    }
+  }
+  if (profile.check_international_fonts) {
+    if (input.book.title) textSamplesForUnicode.push({ text: input.book.title });
+    if (input.book.subtitle) textSamplesForUnicode.push({ text: input.book.subtitle });
+    if (input.book.author_name) textSamplesForUnicode.push({ text: input.book.author_name });
+    if (input.unsupportedGlyphsChecker) {
+      const missingGlyphs = input.unsupportedGlyphsChecker(textSamplesForUnicode);
+      if (missingGlyphs.length > 0) {
+        const preview = missingGlyphs.slice(0, 8).map((g) => `"${g.char}" (${g.codePoint})`).join(", ");
+        pushFinding({
+          fingerprint: makeFingerprint("typography_fonts", "unsupported_pdf_glyphs"),
+          ruleId: "unsupported_pdf_glyphs",
+          module: "typography_fonts",
+          category: "font_coverage",
+          severity: "error",
+          title: `PDF export blocked: ${missingGlyphs.length} unsupported character(s)`,
+          message: `The bundled PDF fonts cannot render ${preview}${missingGlyphs.length > 8 ? "\u2026" : ""}. Export will be blocked so text is never silently dropped.`,
+          remediation: "Remove unsupported characters (such as emojis or unbundled scripts) or embed a matching TrueType font before exporting.",
+          sourceValidator: "server/pdfUnicode.ts:findUnsupportedGlyphs",
+          link: {
+            navTarget: missingGlyphs[0]?.pageNumber ? "designer" : "pdf",
+            label: missingGlyphs[0]?.pageNumber ? `Inspect Page ${missingGlyphs[0].pageNumber}` : "Review Export",
+            pageNumber: missingGlyphs[0]?.pageNumber ?? null,
+            elementId: missingGlyphs[0]?.elementId ?? null
+          },
+          requiresHumanReview: false,
+          metadata: { glyphs: missingGlyphs }
+        });
+      } else {
+        bumpPass("typography_fonts");
+      }
+    } else {
+      const hasNonLatin = textSamplesForUnicode.some((s) => hasHighNonLatinCharacters(s.text));
+      if (hasNonLatin) {
+        pushFinding({
+          fingerprint: makeFingerprint("typography_fonts", "non_latin_script_info"),
+          ruleId: "non_latin_script_info",
+          module: "typography_fonts",
+          category: "font_coverage",
+          severity: "info",
+          title: "Non-Latin / BiDi script detected",
+          message: "Server-side PDF generation will verify exact glyph coverage and apply Unicode shaping & BiDi reordering automatically during export.",
+          remediation: "Run server-side QC or preview the exported PDF to confirm visual shaping.",
+          sourceValidator: "shared/qcEngine.ts:fonts",
+          link: { navTarget: "pdf", label: "Open PDF Production" },
+          requiresHumanReview: true
+        });
+      } else {
+        bumpPass("typography_fonts");
+      }
+    }
+  }
+  const activeFindings = findings.filter(
+    (f) => f.workflowState !== "dismissed" && f.workflowState !== "resolved"
+  );
+  const dismissedCount = findings.filter((f) => f.workflowState === "dismissed").length;
+  const resolvedCount = findings.filter((f) => f.workflowState === "resolved").length;
+  const errorCount = activeFindings.filter((f) => f.severity === "error").length;
+  const warningCount = activeFindings.filter((f) => f.severity === "warning").length;
+  const infoCount = activeFindings.filter((f) => f.severity === "info").length;
+  const totalPassed = [...passedByModule.values()].reduce((a, b) => a + b, 0);
+  const blockingFindings = findings.filter((f) => f.isBlocking);
+  const blockingReasons = blockingFindings.slice(0, 8).map((f) => f.title);
+  const readinessStatus = blockingFindings.length > 0 ? "blocked" : warningCount > 0 ? "ready_with_warnings" : "ready";
+  const summary = readinessStatus === "blocked" ? `Blocked by ${blockingFindings.length} critical issue(s) requiring resolution before print export.` : readinessStatus === "ready_with_warnings" ? `Ready with ${warningCount} warning(s) and ${infoCount} informational note(s) to review.` : `Ready for print export under "${profile.profile_name}". ${totalPassed} automated check(s) passed.`;
+  const categorySummaries = Object.keys(MODULE_LABELS).map(
+    (mod) => {
+      const modFindings = activeFindings.filter((f) => f.module === mod);
+      const errC = modFindings.filter((f) => f.severity === "error").length;
+      const warnC = modFindings.filter((f) => f.severity === "warning").length;
+      const infoC = modFindings.filter((f) => f.severity === "info").length;
+      return {
+        module: mod,
+        label: MODULE_LABELS[mod],
+        errorCount: errC,
+        warningCount: warnC,
+        infoCount: infoC,
+        passedChecks: passedByModule.get(mod) ?? 0,
+        status: errC > 0 ? "error" : warnC > 0 ? "warning" : "pass"
+      };
+    }
+  );
+  const sevRank = { error: 0, warning: 1, info: 2 };
+  findings.sort((a, b) => {
+    const aDone = a.workflowState === "dismissed" || a.workflowState === "resolved" ? 1 : 0;
+    const bDone = b.workflowState === "dismissed" || b.workflowState === "resolved" ? 1 : 0;
+    if (aDone !== bDone) return aDone - bDone;
+    return sevRank[a.severity] - sevRank[b.severity];
+  });
+  const totalElements = pages.reduce((sum, p) => sum + p.elements.length, 0);
+  return {
+    rulesetVersion: KDP_RULESET_METADATA.version,
+    profileId: profile.profile_id,
+    profileConfig: profile,
+    readinessStatus,
+    blockingReasons,
+    errorCount,
+    warningCount,
+    infoCount,
+    passedCount: totalPassed,
+    dismissedCount,
+    resolvedCount,
+    summary,
+    findings,
+    categorySummaries,
+    sourceSnapshotMeta: {
+      researchCount: research.length,
+      hasPlan: Boolean(plan),
+      planStatus: plan ? plan.approval_status ?? plan.status ?? "draft" : null,
+      characterCount: characters.length,
+      visualRefCount: visualRefs.length,
+      draftCount: drafts.length,
+      illustrationCount: illustrations.length,
+      pageCount: pages.length,
+      elementCount: totalElements,
+      hasCover: Boolean(cover)
+    },
+    disclaimer: `Automated checks use ${KDP_RULESET_METADATA.version} and target ${KDP_CONSTANTS.minDpi} DPI. They do NOT replace human editorial review, copyright verification, or the official Amazon KDP Print Previewer.`,
+    checkedAt: input.nowIso ?? (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+
+// server/pdfEngine.ts
+import crypto2 from "node:crypto";
+import {
+  PDFDocument,
+  rgb,
+  degrees
+} from "pdf-lib";
+
+// server/pdfUnicode.ts
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import "regenerator-runtime/runtime.js";
+import fontkit from "@pdf-lib/fontkit";
+import bidiFactory from "bidi-js";
+var bidi = bidiFactory();
+var FONT_FILE_MAP = {
+  sans: "NotoSans-Regular.ttf",
+  sansBold: "NotoSans-Bold.ttf",
+  sansItalic: "NotoSans-Italic.ttf",
+  sansBoldItalic: "NotoSans-BoldItalic.ttf",
+  serif: "NotoSerif-Regular.ttf",
+  serifBold: "NotoSerif-Bold.ttf",
+  mono: "DejaVuSansMono.ttf",
+  monoBold: "DejaVuSansMono-Bold.ttf",
+  arabic: "NotoSansArabic-Regular.ttf",
+  arabicBold: "NotoSansArabic-Bold.ttf",
+  hebrew: "NotoSansHebrew-Regular.ttf",
+  hebrewBold: "NotoSansHebrew-Bold.ttf",
+  devanagari: "NotoSansDevanagari-Regular.ttf",
+  devanagariBold: "NotoSansDevanagari-Bold.ttf"
+};
+var PdfUnsupportedTextError = class extends Error {
+  constructor(glyphs, message) {
+    const sample = glyphs.slice(0, 6).map((g) => `"${g.char}" (${g.codePoint})`).join(", ");
+    super(
+      message ?? `PDF export blocked: ${glyphs.length} unsupported character${glyphs.length === 1 ? "" : "s"} cannot be rendered with embedded fonts (${sample}). Replace or remove these characters or add a matching Unicode font before exporting.`
+    );
+    this.code = "unsupported_glyphs";
+    this.statusCode = 422;
+    this.name = "PdfUnsupportedTextError";
+    this.glyphs = glyphs;
+  }
+};
+var rawFontCache = /* @__PURE__ */ new Map();
+function resolveFontsDir() {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.join(here, "assets", "fonts"),
+    path.join(here, "server", "assets", "fonts"),
+    path.resolve(process.cwd(), "server", "assets", "fonts")
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, FONT_FILE_MAP.sans))) {
+      return dir;
+    }
+  }
+  throw new Error(
+    `Embedded Unicode font directory not found. Checked: ${candidates.join(", ")}`
+  );
+}
+function getRawFont(key) {
+  const cached = rawFontCache.get(key);
+  if (cached) return cached;
+  const dir = resolveFontsDir();
+  const filePath = path.join(dir, FONT_FILE_MAP[key]);
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`Required embedded Unicode font file missing: ${filePath}`);
+  }
+  const bytes = new Uint8Array(fs.readFileSync(filePath));
+  const fkFont = fontkit.create(Buffer.from(bytes));
+  const entry = { key, bytes, fkFont };
+  rawFontCache.set(key, entry);
+  return entry;
+}
+function isArabicCodePoint(cp) {
+  return cp >= 1536 && cp <= 1791 || // Arabic
+  cp >= 1872 && cp <= 1919 || // Arabic Supplement
+  cp >= 2208 && cp <= 2303 || // Arabic Extended-A
+  cp >= 64336 && cp <= 65023 || // Arabic Presentation Forms-A
+  cp >= 65136 && cp <= 65279;
+}
+function isHebrewCodePoint(cp) {
+  return cp >= 1424 && cp <= 1535 || cp >= 64285 && cp <= 64335;
+}
+function isDevanagariCodePoint(cp) {
+  return cp >= 2304 && cp <= 2431 || cp >= 43232 && cp <= 43263;
+}
+function isIgnorableFormatControl(cp) {
+  return cp === 13 || // CR
+  cp === 8203 || // ZWSP
+  cp === 8204 || // ZWNJ
+  cp === 8205 || // ZWJ
+  cp === 8206 || // LRM
+  cp === 8207 || // RLM
+  cp === 8234 || // LRE
+  cp === 8235 || // RLE
+  cp === 8236 || // PDF
+  cp === 8237 || // LRO
+  cp === 8238 || // RLO
+  cp === 8294 || // LRI
+  cp === 8295 || // RLI
+  cp === 8296 || // FSI
+  cp === 8297 || // PDI
+  cp === 65279;
+}
+function isPreferredBold(weight) {
+  return weight === "bold" || weight === "700" || weight === "600" || typeof weight === "number" && weight >= 600;
+}
+function pickBaseFontKey(family, weight, style) {
+  const fam = (family ?? "").toLowerCase();
+  const isBold = isPreferredBold(weight);
+  const isItalic = style === "italic";
+  if (fam.includes("arabic") || fam.includes("naskh") || fam.includes("kufi") || fam.includes("amiri") || fam.includes("cairo")) {
+    return isBold ? "arabicBold" : "arabic";
+  }
+  if (fam.includes("hebrew")) {
+    return isBold ? "hebrewBold" : "hebrew";
+  }
+  if (fam.includes("devanagari") || fam.includes("hindi")) {
+    return isBold ? "devanagariBold" : "devanagari";
+  }
+  if (fam.includes("mono") || fam.includes("courier")) {
+    return isBold ? "monoBold" : "mono";
+  }
+  if (fam.includes("fraunces") || fam.includes("georgia") || fam.includes("serif") || fam.includes("times")) {
+    return isBold ? "serifBold" : "serif";
+  }
+  if (isBold && isItalic) return "sansBoldItalic";
+  if (isBold) return "sansBold";
+  if (isItalic) return "sansItalic";
+  return "sans";
+}
+function chooseFontKeyForCodePoint(cp, preferredKey) {
+  const bold = preferredKey === "sansBold" || preferredKey === "sansBoldItalic" || preferredKey === "serifBold" || preferredKey === "monoBold" || preferredKey === "arabicBold" || preferredKey === "hebrewBold" || preferredKey === "devanagariBold";
+  const candidates = [];
+  if (isArabicCodePoint(cp)) {
+    candidates.push(bold ? "arabicBold" : "arabic", "arabic");
+  } else if (isHebrewCodePoint(cp)) {
+    candidates.push(bold ? "hebrewBold" : "hebrew", "hebrew");
+  } else if (isDevanagariCodePoint(cp)) {
+    candidates.push(bold ? "devanagariBold" : "devanagari", "devanagari");
+  } else {
+    candidates.push(preferredKey);
+  }
+  const fallbacks = [
+    bold ? "sansBold" : "sans",
+    "sans",
+    bold ? "serifBold" : "serif",
+    "serif",
+    bold ? "monoBold" : "mono",
+    "mono",
+    "arabic",
+    "hebrew",
+    "devanagari"
+  ];
+  for (const key of [...candidates, ...fallbacks]) {
+    if (candidates.indexOf(key) !== -1 || fallbacks.indexOf(key) !== -1) {
+      const entry = getRawFont(key);
+      if (entry.fkFont.hasGlyphForCodePoint(cp)) {
+        return key;
+      }
+    }
+  }
+  return null;
+}
+function findUnsupportedGlyphs(text, preferredKey = "sans", ctx) {
+  const missing = /* @__PURE__ */ new Map();
+  for (const ch of text) {
+    if (ch === "\n" || ch === "	" || ch === " ") continue;
+    const cp = ch.codePointAt(0);
+    if (cp === void 0 || isIgnorableFormatControl(cp)) continue;
+    if (!chooseFontKeyForCodePoint(cp, preferredKey)) {
+      const hex = `U+${cp.toString(16).toUpperCase().padStart(4, "0")}`;
+      const existing = missing.get(hex);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        missing.set(hex, {
+          char: ch,
+          codePoint: hex,
+          count: 1,
+          pageNumber: ctx?.pageNumber,
+          elementId: ctx?.elementId
+        });
+      }
+    }
+  }
+  return Array.from(missing.values());
+}
+function hasRtlCharacters(text) {
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    if (cp === void 0) continue;
+    if (isArabicCodePoint(cp) || isHebrewCodePoint(cp)) return true;
+  }
+  return false;
+}
+function detectParagraphDirection(text) {
+  const clean = text.replace(/\r/g, "");
+  if (!clean.trim()) return "ltr";
+  const info = bidi.getEmbeddingLevels(clean, "auto");
+  return info.paragraphs.length > 0 && info.paragraphs[0].level % 2 === 1 ? "rtl" : "ltr";
+}
+function measureRunAt1pt(text, fontKey) {
+  if (!text) return 0;
+  const fk = getRawFont(fontKey).fkFont;
+  const layout = fk.layout(text);
+  const scale = 1 / fk.unitsPerEm;
+  let total = 0;
+  for (const pos of layout.positions) {
+    total += pos.xAdvance * scale;
+  }
+  return total;
+}
+function normalizeLineBreaks(text) {
+  return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\t/g, "  ");
+}
+function createUnicodeFontBundle(doc) {
+  doc.registerFontkit(fontkit);
+  const embedded = /* @__PURE__ */ new Map();
+  const unsupportedMap = /* @__PURE__ */ new Map();
+  const recordUnsupported = (glyphs) => {
+    for (const g of glyphs) {
+      const key = `${g.codePoint}|${g.pageNumber ?? ""}|${g.elementId ?? ""}`;
+      const prev = unsupportedMap.get(key);
+      if (prev) {
+        prev.count += g.count;
+      } else {
+        unsupportedMap.set(key, { ...g });
+      }
+    }
+  };
+  const getFont = async (key) => {
+    const existing = embedded.get(key);
+    if (existing) return existing;
+    const raw = getRawFont(key);
+    const font = await doc.embedFont(raw.bytes, { subset: true });
+    embedded.set(key, font);
+    return font;
+  };
+  const splitIntoFontRuns = (text, preferredKey, direction, allowWhitespaceOverride) => {
+    const runs = [];
+    let currentFont = null;
+    let currentBuf = "";
+    const flush = () => {
+      if (!currentBuf || !currentFont) return;
+      runs.push({
+        text: currentBuf,
+        fontKey: currentFont,
+        direction,
+        widthAt1pt: measureRunAt1pt(currentBuf, currentFont),
+        isSpace: /^\s+$/.test(currentBuf)
+      });
+      currentBuf = "";
+    };
+    for (const ch of text) {
+      const cp = ch.codePointAt(0);
+      if (cp === void 0 || isIgnorableFormatControl(cp)) continue;
+      let chosen;
+      if (ch === " ") {
+        if (allowWhitespaceOverride && currentFont) {
+          chosen = currentFont;
+        } else {
+          chosen = chooseFontKeyForCodePoint(cp, preferredKey) ?? "sans";
+        }
+      } else {
+        chosen = chooseFontKeyForCodePoint(cp, preferredKey);
+      }
+      if (!chosen) {
+        const hex = `U+${cp.toString(16).toUpperCase().padStart(4, "0")}`;
+        recordUnsupported([{ char: ch, codePoint: hex, count: 1 }]);
+        continue;
+      }
+      if (currentFont === null) {
+        currentFont = chosen;
+        currentBuf = ch;
+      } else if (currentFont === chosen) {
+        currentBuf += ch;
+      } else {
+        flush();
+        currentFont = chosen;
+        currentBuf = ch;
+      }
+    }
+    flush();
+    return runs;
+  };
+  const shapeAndReorderLine = (line, baseDir, preferredKey) => {
+    if (!line) return [];
+    const embedding = bidi.getEmbeddingLevels(line, baseDir);
+    const levels = embedding.levels;
+    const chars = Array.from(line);
+    const charMeta = [];
+    let utf16Offset = 0;
+    for (let i = 0; i < chars.length; i += 1) {
+      const ch = chars[i];
+      const cp = ch.codePointAt(0) ?? 32;
+      const lvl = levels[utf16Offset] ?? 0;
+      const mirrored = lvl % 2 === 1 ? bidi.getMirroredCharacter(ch) ?? ch : ch;
+      charMeta.push({ ch: mirrored, level: lvl, cp, origIdx: i });
+      utf16Offset += ch.length;
+    }
+    const reorderSegments = bidi.getReorderSegments(line, embedding);
+    const charOrder = charMeta.map((_, i) => i);
+    const offsetToCharIdx = /* @__PURE__ */ new Map();
+    let off = 0;
+    for (let i = 0; i < chars.length; i += 1) {
+      offsetToCharIdx.set(off, i);
+      off += chars[i].length;
+    }
+    for (const [startU16, endU16] of reorderSegments) {
+      const s = offsetToCharIdx.get(startU16);
+      const e = offsetToCharIdx.get(endU16);
+      if (s !== void 0 && e !== void 0 && s < e) {
+        let left = s;
+        let right = e;
+        while (left < right) {
+          const tmp = charOrder[left];
+          charOrder[left] = charOrder[right];
+          charOrder[right] = tmp;
+          left += 1;
+          right -= 1;
+        }
+      }
+    }
+    const segments = [];
+    for (const idx of charOrder) {
+      const m = charMeta[idx];
+      const dir = m.level % 2 === 1 ? "rtl" : "ltr";
+      const prev = segments[segments.length - 1];
+      if (prev && prev.level === m.level) {
+        prev.items.push({ ch: m.ch, origIdx: m.origIdx, cp: m.cp });
+      } else {
+        segments.push({
+          level: m.level,
+          direction: dir,
+          items: [{ ch: m.ch, origIdx: m.origIdx, cp: m.cp }]
+        });
+      }
+    }
+    const visualRuns = [];
+    for (const seg of segments) {
+      if (seg.direction === "rtl") {
+        const hasStrongRtl = seg.items.some(
+          (it) => isArabicCodePoint(it.cp) || isHebrewCodePoint(it.cp)
+        );
+        if (hasStrongRtl) {
+          const isRtlCharFont = (fk) => fk === "arabic" || fk === "arabicBold" || fk === "hebrew" || fk === "hebrewBold";
+          const resolved = [];
+          for (const it of seg.items) {
+            if (isIgnorableFormatControl(it.cp)) continue;
+            const useFont = it.ch === " " ? chooseFontKeyForCodePoint(it.cp, "sans") ?? "sans" : chooseFontKeyForCodePoint(it.cp, preferredKey);
+            if (!useFont) {
+              const hex = `U+${it.cp.toString(16).toUpperCase().padStart(4, "0")}`;
+              recordUnsupported([{ char: it.ch, codePoint: hex, count: 1 }]);
+              continue;
+            }
+            resolved.push({
+              ch: it.ch,
+              origIdx: it.origIdx,
+              cp: it.cp,
+              fontKey: useFont,
+              isRtlFont: isRtlCharFont(useFont)
+            });
+          }
+          for (let i = 1; i < resolved.length - 1; i += 1) {
+            if (resolved[i].ch === " " && resolved[i - 1].isRtlFont && resolved[i + 1].isRtlFont && resolved[i - 1].fontKey === resolved[i + 1].fontKey) {
+              resolved[i].fontKey = resolved[i - 1].fontKey;
+              resolved[i].isRtlFont = true;
+            }
+          }
+          let idx = 0;
+          while (idx < resolved.length) {
+            const start = resolved[idx];
+            let end = idx + 1;
+            while (end < resolved.length && resolved[end].fontKey === start.fontKey) {
+              end += 1;
+            }
+            const slice = resolved.slice(idx, end);
+            const runText = start.isRtlFont ? slice.sort((a, b) => a.origIdx - b.origIdx).map((x) => x.ch).join("") : slice.map((x) => x.ch).join("");
+            visualRuns.push({
+              text: runText,
+              fontKey: start.fontKey,
+              direction: start.isRtlFont ? "rtl" : "ltr",
+              widthAt1pt: measureRunAt1pt(runText, start.fontKey),
+              isSpace: /^\s+$/.test(runText)
+            });
+            idx = end;
+          }
+        } else {
+          const text = seg.items.map((it) => it.ch).join("");
+          visualRuns.push(...splitIntoFontRuns(text, preferredKey, "ltr", false));
+        }
+      } else {
+        const text = seg.items.map((it) => it.ch).join("");
+        visualRuns.push(...splitIntoFontRuns(text, preferredKey, "ltr", false));
+      }
+    }
+    return visualRuns;
+  };
+  const measureText = (text, preferredKey, fontSize) => {
+    if (!text) return 0;
+    const clean = normalizeLineBreaks(text);
+    const dir = detectParagraphDirection(clean);
+    const runs = shapeAndReorderLine(clean, dir, preferredKey);
+    return runs.reduce((sum, r) => sum + r.widthAt1pt * fontSize, 0);
+  };
+  return {
+    doc,
+    embedded,
+    get unsupportedGlyphs() {
+      return Array.from(unsupportedMap.values());
+    },
+    getFont,
+    recordUnsupported,
+    measureText,
+    shapeAndReorderLine
+  };
+}
+function wrapUnicodeTextLines(text, bundle, preferredKey, fontSize, maxWidth) {
+  const safeW = Math.max(12, maxWidth);
+  const out = [];
+  const paragraphs = normalizeLineBreaks(text).split("\n");
+  for (const para of paragraphs) {
+    if (!para.trim()) {
+      out.push({ text: "", direction: "ltr" });
+      continue;
+    }
+    const baseDir = detectParagraphDirection(para);
+    const words = para.split(/\s+/).filter(Boolean);
+    let line = "";
+    const pushWrappedWord = (word) => {
+      if (bundle.measureText(word, preferredKey, fontSize) <= safeW) {
+        line = word;
+        return;
+      }
+      let chunk = "";
+      for (const ch of word) {
+        const candidate = chunk + ch;
+        if (chunk && bundle.measureText(candidate, preferredKey, fontSize) > safeW) {
+          out.push({ text: chunk, direction: baseDir });
+          chunk = ch;
+        } else {
+          chunk = candidate;
+        }
+      }
+      line = chunk;
+    };
+    for (const word of words) {
+      const candidate = line ? `${line} ${word}` : word;
+      if (bundle.measureText(candidate, preferredKey, fontSize) <= safeW) {
+        line = candidate;
+      } else {
+        if (line) out.push({ text: line, direction: baseDir });
+        pushWrappedWord(word);
+      }
+    }
+    if (line) out.push({ text: line, direction: baseDir });
+  }
+  return out;
+}
+async function drawUnicodeTextLine(page, text, bundle, opts) {
+  const clean = normalizeLineBreaks(text);
+  const missing = findUnsupportedGlyphs(clean, opts.fontKey, opts.ctx);
+  if (missing.length > 0) {
+    bundle.recordUnsupported(missing);
+    return { widthPt: 0, direction: opts.baseDirection ?? "ltr" };
+  }
+  const direction = opts.baseDirection ?? detectParagraphDirection(clean);
+  const runs = bundle.shapeAndReorderLine(clean, direction, opts.fontKey);
+  const totalWidth = runs.reduce((sum, r) => sum + r.widthAt1pt * opts.fontSize, 0);
+  let cursorX = opts.x;
+  if (opts.maxWidth !== void 0) {
+    if (opts.align === "center") {
+      cursorX = opts.x + (opts.maxWidth - totalWidth) / 2;
+    } else if (opts.align === "right") {
+      cursorX = opts.x + opts.maxWidth - totalWidth;
+    }
+  }
+  for (const run of runs) {
+    const runW = run.widthAt1pt * opts.fontSize;
+    if (run.text.length > 0) {
+      const pdfFont = await bundle.getFont(run.fontKey);
+      page.drawText(run.text, {
+        x: cursorX,
+        y: opts.y,
+        size: opts.fontSize,
+        font: pdfFont,
+        color: opts.color,
+        opacity: opts.opacity ?? 1
+      });
+    }
+    cursorX += runW;
+  }
+  return { widthPt: totalWidth, direction };
+}
+async function drawUnicodeWrappedText(page, text, bundle, opts) {
+  const clean = normalizeLineBreaks(text);
+  const missing = findUnsupportedGlyphs(clean, opts.fontKey, opts.ctx);
+  if (missing.length > 0) {
+    bundle.recordUnsupported(missing);
+    return { lineCount: 0, overflowed: false, hasRtl: hasRtlCharacters(clean) };
+  }
+  const innerW = Math.max(8, opts.width - opts.padding * 2);
+  const lines = wrapUnicodeTextLines(clean, bundle, opts.fontKey, opts.fontSize, innerW);
+  const lineBoxH = opts.fontSize * opts.lineHeight;
+  let cursorY = opts.yTop - opts.padding - opts.fontSize;
+  const bottomLimit = opts.yTop - opts.height + opts.padding - opts.fontSize * 0.25;
+  let overflowed = false;
+  let hasRtl = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineObj = lines[i];
+    if (lineObj.direction === "rtl") hasRtl = true;
+    if (cursorY < bottomLimit) {
+      overflowed = true;
+      break;
+    }
+    if (lineObj.text) {
+      let resolvedAlign = "left";
+      if (opts.align === "center") resolvedAlign = "center";
+      else if (opts.align === "right") resolvedAlign = "right";
+      else if (opts.align === "auto" || !opts.align) {
+        resolvedAlign = lineObj.direction === "rtl" ? "right" : "left";
+      } else if (opts.align === "justify") {
+        resolvedAlign = lineObj.direction === "rtl" ? "right" : "left";
+      } else if (opts.align === "left") {
+        resolvedAlign = "left";
+      }
+      await drawUnicodeTextLine(page, lineObj.text, bundle, {
+        x: opts.x + opts.padding,
+        y: cursorY,
+        maxWidth: innerW,
+        fontKey: opts.fontKey,
+        fontSize: opts.fontSize,
+        color: opts.color,
+        opacity: opts.opacity,
+        align: resolvedAlign,
+        baseDirection: lineObj.direction,
+        ctx: opts.ctx
+      });
+    }
+    cursorY -= lineBoxH;
+  }
+  return { lineCount: lines.length, overflowed, hasRtl };
+}
+
+// server/pdfEngine.ts
+function parseHexColor(value, fallbackHex = "#1F1D1A") {
+  if (typeof value !== "string") return { color: hexToRgb(fallbackHex), opacity: 1 };
+  const trimmed = value.trim().toLowerCase();
+  if (!trimmed || trimmed === "transparent" || trimmed === "none") return null;
+  if (trimmed === "white") return { color: rgb(1, 1, 1), opacity: 1 };
+  if (trimmed === "black") return { color: rgb(0, 0, 0), opacity: 1 };
+  const match = /^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(trimmed);
+  if (!match) return { color: hexToRgb(fallbackHex), opacity: 1 };
+  let hex = match[1];
+  if (hex.length === 3) {
+    hex = hex.split("").map((ch) => ch + ch).join("");
+  }
+  const r = parseInt(hex.slice(0, 2), 16) / 255;
+  const g = parseInt(hex.slice(2, 4), 16) / 255;
+  const b = parseInt(hex.slice(4, 6), 16) / 255;
+  const a = hex.length === 8 ? parseInt(hex.slice(6, 8), 16) / 255 : 1;
+  return { color: rgb(r, g, b), opacity: a };
+}
+function hexToRgb(hex) {
+  const clean = hex.replace("#", "");
+  return rgb(
+    parseInt(clean.slice(0, 2), 16) / 255,
+    parseInt(clean.slice(2, 4), 16) / 255,
+    parseInt(clean.slice(4, 6), 16) / 255
+  );
+}
+function checkTextGlyphs(bundle, text, fontKey, ctx) {
+  const missing = findUnsupportedGlyphs(text, fontKey, ctx);
+  if (missing.length > 0) {
+    bundle.recordUnsupported(missing);
+    return false;
+  }
+  return true;
+}
+async function drawRotatedUnicodeSpineLine(page, text, bundle, opts) {
+  const clean = normalizeLineBreaks(text).replace(/\n+/g, " ").trim();
+  if (!clean) return { hasRtl: false };
+  if (!checkTextGlyphs(bundle, clean, opts.fontKey, opts.ctx)) {
+    return { hasRtl: hasRtlCharacters(clean) };
+  }
+  const baseDir = detectParagraphDirection(clean);
+  const runs = bundle.shapeAndReorderLine(clean, baseDir, opts.fontKey);
+  const totalWidth = runs.reduce((sum, r) => sum + r.widthAt1pt * opts.fontSize, 0);
+  let cursorY = opts.yTop - Math.max(12, (opts.height - totalWidth) / 2);
+  for (const run of runs) {
+    const runW = run.widthAt1pt * opts.fontSize;
+    if (run.text.length > 0) {
+      const pdfFont = await bundle.getFont(run.fontKey);
+      page.drawText(run.text, {
+        x: opts.centerX - opts.fontSize * 0.35,
+        y: cursorY,
+        size: opts.fontSize,
+        font: pdfFont,
+        color: opts.color,
+        opacity: opts.opacity ?? 1,
+        rotate: degrees(-90)
+      });
+    }
+    cursorY -= runW;
+  }
+  return { hasRtl: baseDir === "rtl" || hasRtlCharacters(clean) };
+}
+async function embedImageCached(doc, asset, cache, warnings, ctx) {
+  if (!asset || !asset.bytes || asset.bytes.length === 0) return null;
+  if (cache.has(asset.id)) return cache.get(asset.id);
+  const mime = (asset.mimeType || "").toLowerCase();
+  let embedded = null;
+  try {
+    if (mime === "image/png") {
+      embedded = await doc.embedPng(asset.bytes);
+    } else if (mime === "image/jpeg" || mime === "image/jpg") {
+      embedded = await doc.embedJpg(asset.bytes);
+    } else {
+      warnings.push({
+        code: "unsupported_image_format",
+        severity: "warning",
+        pageNumber: ctx.pageNumber,
+        elementId: ctx.elementId,
+        message: `Image "${asset.title || asset.id}" (${mime || "unknown"}) could not be embedded directly. Convert WebP assets to PNG/JPEG before final KDP submission.`
+      });
+      return null;
+    }
+  } catch {
+    warnings.push({
+      code: "image_embed_failed",
+      severity: "warning",
+      pageNumber: ctx.pageNumber,
+      elementId: ctx.elementId,
+      message: `Image "${asset.title || asset.id}" bytes could not be decoded for PDF embedding.`
+    });
+    return null;
+  }
+  const wIn = Math.max(0.1, ctx.widthPt / PT_PER_INCH);
+  const hIn = Math.max(0.1, ctx.heightPt / PT_PER_INCH);
+  const effDpi = Math.round(Math.min(embedded.width / wIn, embedded.height / hIn));
+  if (effDpi < KDP_CONSTANTS.minDpi) {
+    warnings.push({
+      code: "low_image_dpi",
+      severity: effDpi < 150 ? "error" : "warning",
+      pageNumber: ctx.pageNumber,
+      elementId: ctx.elementId,
+      message: `Image "${asset.title || asset.id}" renders at ~${effDpi} DPI (KDP recommends ${KDP_CONSTANTS.minDpi} DPI).`
+    });
+  }
+  cache.set(asset.id, embedded);
+  return embedded;
+}
+function drawFittedImage(page, image, boxX, boxYBottom, boxW, boxH, fit, opacity = 1) {
+  if (fit === "fill") {
+    page.drawImage(image, { x: boxX, y: boxYBottom, width: boxW, height: boxH, opacity });
+    return;
+  }
+  const imgRatio = image.width / Math.max(1, image.height);
+  const boxRatio = boxW / Math.max(1, boxH);
+  let drawW = boxW;
+  let drawH = boxH;
+  if (fit === "contain") {
+    if (imgRatio > boxRatio) {
+      drawW = boxW;
+      drawH = boxW / imgRatio;
+    } else {
+      drawH = boxH;
+      drawW = boxH * imgRatio;
+    }
+  } else {
+    if (imgRatio > boxRatio) {
+      drawW = boxW;
+      drawH = boxW / imgRatio;
+    } else {
+      drawH = boxH;
+      drawW = boxH * imgRatio;
+    }
+  }
+  page.drawImage(image, {
+    x: boxX + (boxW - drawW) / 2,
+    y: boxYBottom + (boxH - drawH) / 2,
+    width: drawW,
+    height: drawH,
+    opacity
+  });
+}
+function sha256Hex(bytes) {
+  return crypto2.createHash("sha256").update(bytes).digest("hex");
+}
+function extractBookSpec(book) {
+  return {
+    book_format: book.book_format,
+    interior_type: book.interior_type,
+    paper_type: book.paper_type,
+    ink_type: book.ink_type,
+    trim_size: book.trim_size,
+    target_page_count: book.target_page_count,
+    bleed_config: book.bleed_config
+  };
+}
+async function generateInteriorPdf(input) {
+  const { book, pages, elementsByPage, imagesById, includeProofGuides = false } = input;
+  const spec = extractBookSpec(book);
+  const kdp = evaluateKdpSpecs(spec);
+  const warnings = [];
+  for (const err of kdp.errors) {
+    warnings.push({ code: `kdp_${err.id}`, severity: "error", message: err.message });
+  }
+  if (pages.length === 0) {
+    warnings.push({
+      code: "no_pages",
+      severity: "warning",
+      message: "No Page Designer pages were found; generated a single blank trim-sized proof page."
+    });
+  }
+  if (pages.length > 0 && pages.length % 2 !== 0) {
+    warnings.push({
+      code: "odd_page_count",
+      severity: "warning",
+      message: `Interior has ${pages.length} pages (odd). KDP automatically appends a blank page during print manufacturing.`
+    });
+  }
+  const doc = await PDFDocument.create();
+  doc.setTitle(normalizeLineBreaks(book.title || "MyBoo Book Interior"));
+  doc.setAuthor(normalizeLineBreaks(book.author_name || ""));
+  doc.setSubject(normalizeLineBreaks(book.subtitle || "Children\u2019s Book Interior PDF"));
+  doc.setKeywords((book.keywords ?? []).map((kw) => normalizeLineBreaks(String(kw))));
+  doc.setCreator("MyBoo Book Studio (Phase 8 PDF Engine)");
+  doc.setProducer(`MyBoo Book Studio / pdf-lib + fontkit / ${KDP_RULESET_METADATA.version}`);
+  doc.setCreationDate(/* @__PURE__ */ new Date());
+  const unicodeFonts = createUnicodeFontBundle(doc);
+  let hasRtlText = false;
+  const imageCache = /* @__PURE__ */ new Map();
+  let embeddedImageCount = 0;
+  let skippedImageCount = 0;
+  const sortedPages = [...pages].sort((a, b) => a.page_number - b.page_number);
+  const renderList = sortedPages.length > 0 ? sortedPages : [{ id: "__blank__", page_number: 1, title: "Blank Page", background_spec: { backgroundColor: "#ffffff" } }];
+  const firstGeom = getPageGeometryPt(spec, 1, renderList[0].bleed_enabled);
+  for (const pg of renderList) {
+    const geom = getPageGeometryPt(spec, pg.page_number, pg.bleed_enabled);
+    const pdfPage = doc.addPage([geom.pdfWidthPt, geom.pdfHeightPt]);
+    pdfPage.setMediaBox(0, 0, geom.pdfWidthPt, geom.pdfHeightPt);
+    pdfPage.setBleedBox(0, 0, geom.pdfWidthPt, geom.pdfHeightPt);
+    pdfPage.setTrimBox(geom.bleedPt, geom.bleedPt, geom.trimWidthPt, geom.trimHeightPt);
+    const bgParsed = parseHexColor(pg.background_spec?.backgroundColor ?? "#ffffff", "#ffffff");
+    if (bgParsed) {
+      pdfPage.drawRectangle({
+        x: 0,
+        y: 0,
+        width: geom.pdfWidthPt,
+        height: geom.pdfHeightPt,
+        color: bgParsed.color,
+        opacity: bgParsed.opacity
+      });
+    }
+    const els = [...elementsByPage[pg.id] ?? []].filter((el) => el.visible !== false).sort((a, b) => a.z_index - b.z_index);
+    const layoutReport = validatePageLayout({
+      spec,
+      pageNumber: pg.page_number,
+      bleedOverride: pg.bleed_enabled,
+      elements: els
+    });
+    for (const issue of layoutReport.issues) {
+      if (issue.severity === "error" || issue.severity === "warning") {
+        warnings.push({
+          code: `layout_${issue.category}`,
+          severity: issue.severity,
+          pageNumber: pg.page_number,
+          elementId: issue.elementId,
+          message: `p.${pg.page_number}: ${issue.message}`
+        });
+      }
+    }
+    const toPdfX = (xPt) => geom.bleedPt + xPt;
+    const toPdfTopY = (yPt) => geom.pdfHeightPt - (geom.bleedPt + yPt);
+    for (const el of els) {
+      const s = el.style ?? {};
+      const c = el.content ?? {};
+      const x = toPdfX(el.x);
+      const yTop = toPdfTopY(el.y);
+      const yBottom = yTop - el.height;
+      const opacity = typeof s.opacity === "number" ? Math.max(0, Math.min(1, s.opacity)) : 1;
+      const bg = parseHexColor(s.backgroundColor, "#ffffff");
+      const borderColor = parseHexColor(s.borderColor, "#CFC8B8");
+      const borderW = Number(s.borderWidth ?? 0);
+      if (bg && el.element_type !== "shape") {
+        pdfPage.drawRectangle({
+          x,
+          y: yBottom,
+          width: el.width,
+          height: el.height,
+          color: bg.color,
+          opacity: bg.opacity * opacity
+        });
+      }
+      if (borderColor && borderW > 0 && s.borderStyle !== "none" && el.element_type !== "shape") {
+        pdfPage.drawRectangle({
+          x,
+          y: yBottom,
+          width: el.width,
+          height: el.height,
+          borderColor: borderColor.color,
+          borderWidth: borderW,
+          borderOpacity: borderColor.opacity * opacity,
+          borderDashArray: s.borderStyle === "dashed" ? [5, 4] : void 0
+        });
+      }
+      if (el.element_type === "background") {
+        continue;
+      }
+      if (el.element_type === "image") {
+        const asset = el.illustration_id ? imagesById?.get(el.illustration_id) : void 0;
+        if (asset) {
+          const img = await embedImageCached(doc, asset, imageCache, warnings, {
+            pageNumber: pg.page_number,
+            elementId: el.id,
+            widthPt: el.width,
+            heightPt: el.height
+          });
+          if (img) {
+            drawFittedImage(pdfPage, img, x, yBottom, el.width, el.height, s.objectFit ?? "contain", opacity);
+            embeddedImageCount += 1;
+          } else {
+            skippedImageCount += 1;
+          }
+        } else if (el.illustration_id) {
+          skippedImageCount += 1;
+          warnings.push({
+            code: "missing_image_bytes",
+            severity: "warning",
+            pageNumber: pg.page_number,
+            elementId: el.id,
+            message: `p.${pg.page_number}: Linked illustration "${el.name || el.illustration_id}" image file could not be loaded.`
+          });
+        }
+        continue;
+      }
+      if (el.element_type === "shape") {
+        const kind = s.shapeKind ?? "rectangle";
+        const lineCol = parseHexColor(s.borderColor ?? s.lineColor ?? "#1F1D1A", "#1F1D1A");
+        if (kind === "line" && lineCol) {
+          pdfPage.drawLine({
+            start: { x, y: yBottom + el.height / 2 },
+            end: { x: x + el.width, y: yBottom + el.height / 2 },
+            thickness: Math.max(0.75, borderW || 1.5),
+            color: lineCol.color,
+            opacity: opacity * lineCol.opacity
+          });
+        } else if (kind === "ellipse") {
+          pdfPage.drawEllipse({
+            x: x + el.width / 2,
+            y: yBottom + el.height / 2,
+            xScale: el.width / 2,
+            yScale: el.height / 2,
+            color: bg?.color,
+            opacity: bg ? bg.opacity * opacity : void 0,
+            borderColor: borderColor?.color,
+            borderWidth: borderW > 0 ? borderW : void 0
+          });
+        } else {
+          pdfPage.drawRectangle({
+            x,
+            y: yBottom,
+            width: el.width,
+            height: el.height,
+            color: bg?.color,
+            opacity: bg ? bg.opacity * opacity : void 0,
+            borderColor: borderColor?.color,
+            borderWidth: borderW > 0 ? borderW : void 0
+          });
+        }
+        continue;
+      }
+      if (el.element_type === "writing_lines") {
+        const lines = Math.max(1, Math.min(16, Number(c.lines ?? 4)));
+        const showMidline = c.showMidline !== false;
+        const lc = parseHexColor(s.lineColor ?? "#7A746A", "#7A746A").color;
+        const step = el.height / lines;
+        for (let i = 0; i < lines; i += 1) {
+          const topLine = yTop - i * step - step * 0.18;
+          const botLine = yTop - i * step - step * 0.82;
+          const midLine = (topLine + botLine) / 2;
+          pdfPage.drawLine({ start: { x, y: topLine }, end: { x: x + el.width, y: topLine }, thickness: 0.8, color: lc });
+          if (showMidline) {
+            pdfPage.drawLine({
+              start: { x, y: midLine },
+              end: { x: x + el.width, y: midLine },
+              thickness: 0.6,
+              color: lc,
+              dashArray: [4, 4]
+            });
+          }
+          pdfPage.drawLine({ start: { x, y: botLine }, end: { x: x + el.width, y: botLine }, thickness: 0.8, color: lc });
+        }
+        continue;
+      }
+      if (el.element_type === "tracing_letters") {
+        const rows = Math.max(1, Math.min(6, Number(c.rows ?? 2)));
+        const text2 = normalizeLineBreaks(String(c.text ?? "A  a  A  a"));
+        const lc = parseHexColor(s.lineColor ?? "#B5AFA2", "#B5AFA2").color;
+        const tc = parseHexColor(s.color ?? "#8A8478", "#8A8478").color;
+        const fontKey = pickBaseFontKey(s.fontFamily, s.fontWeight, s.fontStyle);
+        const fSize = Math.max(10, Math.min(72, Number(s.fontSize ?? 34)));
+        const rowH = el.height / rows;
+        for (let i = 0; i < rows; i += 1) {
+          const rTop = yTop - i * rowH;
+          const rBot = rTop - rowH;
+          pdfPage.drawLine({ start: { x, y: rTop - 4 }, end: { x: x + el.width, y: rTop - 4 }, thickness: 0.6, color: lc });
+          pdfPage.drawLine({ start: { x, y: rBot + 4 }, end: { x: x + el.width, y: rBot + 4 }, thickness: 0.6, color: lc });
+          const res = await drawUnicodeTextLine(pdfPage, text2, unicodeFonts, {
+            x: x + 4,
+            y: rBot + (rowH - fSize) / 2 + 4,
+            maxWidth: Math.max(8, el.width - 8),
+            fontKey,
+            fontSize: fSize,
+            color: tc,
+            opacity: 0.48,
+            align: "center",
+            ctx: { pageNumber: pg.page_number, elementId: el.id }
+          });
+          if (res.direction === "rtl") hasRtlText = true;
+        }
+        continue;
+      }
+      if (el.element_type === "worksheet_grid") {
+        const rows = Math.max(1, Math.min(8, Number(c.rows ?? 3)));
+        const cols = Math.max(1, Math.min(8, Number(c.cols ?? 3)));
+        const lc = parseHexColor(s.lineColor ?? "#8B8579", "#8B8579").color;
+        let gridTop = yTop;
+        let gridH = el.height;
+        if (typeof c.label === "string" && c.label.trim()) {
+          const res = await drawUnicodeTextLine(pdfPage, c.label, unicodeFonts, {
+            x: x + 2,
+            y: yTop - 10,
+            maxWidth: Math.max(8, el.width - 4),
+            fontKey: "sans",
+            fontSize: 9,
+            color: hexToRgb("#5C574E"),
+            align: detectParagraphDirection(c.label) === "rtl" ? "right" : "left",
+            ctx: { pageNumber: pg.page_number, elementId: el.id }
+          });
+          if (res.direction === "rtl") hasRtlText = true;
+          gridTop -= 16;
+          gridH = Math.max(20, el.height - 16);
+        }
+        const cellW = el.width / cols;
+        const cellH = gridH / rows;
+        for (let r = 0; r <= rows; r += 1) {
+          const ly = gridTop - r * cellH;
+          pdfPage.drawLine({ start: { x, y: ly }, end: { x: x + el.width, y: ly }, thickness: 0.75, color: lc });
+        }
+        for (let col = 0; col <= cols; col += 1) {
+          const lx = x + col * cellW;
+          pdfPage.drawLine({ start: { x: lx, y: gridTop }, end: { x: lx, y: gridTop - gridH }, thickness: 0.75, color: lc });
+        }
+        continue;
+      }
+      if (el.element_type === "answer_area") {
+        const res = await drawUnicodeWrappedText(pdfPage, String(c.label ?? "Answer space"), unicodeFonts, {
+          x,
+          yTop,
+          width: el.width,
+          height: el.height,
+          fontKey: "sans",
+          fontSize: 10,
+          lineHeight: 1.35,
+          color: hexToRgb("#5C574E"),
+          align: "auto",
+          padding: Number(s.padding ?? 8),
+          ctx: { pageNumber: pg.page_number, elementId: el.id }
+        });
+        if (res.hasRtl) hasRtlText = true;
+        if (res.overflowed) {
+          warnings.push({
+            code: "text_overflow",
+            severity: "error",
+            pageNumber: pg.page_number,
+            elementId: el.id,
+            message: `p.${pg.page_number}: Answer area text exceeds its bounding box height.`
+          });
+        }
+        continue;
+      }
+      if (el.element_type === "matching_activity") {
+        const left = Array.isArray(c.left_items) ? c.left_items : ["A", "B", "C"];
+        const right = Array.isArray(c.right_items) ? c.right_items : ["1", "2", "3"];
+        const pad = Number(s.padding ?? 14);
+        const fSize = Number(s.fontSize ?? 13);
+        const fontKey = pickBaseFontKey(s.fontFamily, s.fontWeight, s.fontStyle);
+        const textCol = parseHexColor(s.color ?? "#1F1D1A", "#1F1D1A").color;
+        const count = Math.max(left.length, right.length, 1);
+        const rowH = (el.height - pad * 2) / count;
+        for (let i = 0; i < count; i += 1) {
+          const cy = yTop - pad - i * rowH - rowH / 2;
+          if (left[i]) {
+            const res = await drawUnicodeTextLine(pdfPage, String(left[i]), unicodeFonts, {
+              x: x + pad,
+              y: cy - fSize / 3,
+              maxWidth: Math.max(12, el.width * 0.36 - pad),
+              fontKey,
+              fontSize: fSize,
+              color: textCol,
+              align: "left",
+              ctx: { pageNumber: pg.page_number, elementId: el.id }
+            });
+            if (res.direction === "rtl") hasRtlText = true;
+            pdfPage.drawCircle({
+              x: x + el.width * 0.4,
+              y: cy,
+              size: 3.5,
+              color: hexToRgb("#1F1D1A")
+            });
+          }
+          if (right[i]) {
+            pdfPage.drawCircle({
+              x: x + el.width * 0.6,
+              y: cy,
+              size: 3.5,
+              color: hexToRgb("#B87D2F")
+            });
+            const res = await drawUnicodeTextLine(pdfPage, String(right[i]), unicodeFonts, {
+              x: x + el.width * 0.64,
+              y: cy - fSize / 3,
+              maxWidth: Math.max(12, el.width * 0.36 - pad),
+              fontKey,
+              fontSize: fSize,
+              color: textCol,
+              align: "right",
+              ctx: { pageNumber: pg.page_number, elementId: el.id }
+            });
+            if (res.direction === "rtl") hasRtlText = true;
+          }
+        }
+        continue;
+      }
+      if (el.element_type === "qa_block") {
+        const items = Array.isArray(c.qa_items) ? c.qa_items : [];
+        const pad = Number(s.padding ?? 12);
+        const fSize = Number(s.fontSize ?? 12.5);
+        const qFontKey = pickBaseFontKey(s.fontFamily, "600", s.fontStyle);
+        const aFontKey = pickBaseFontKey(s.fontFamily, "400", s.fontStyle);
+        const textCol = parseHexColor(s.color ?? "#1F1D1A", "#1F1D1A").color;
+        const rowH = (el.height - pad * 2) / Math.max(1, items.length);
+        for (let idx = 0; idx < items.length; idx += 1) {
+          const item = items[idx];
+          const qTop = yTop - pad - idx * rowH;
+          const qText = String(item.q ?? "");
+          if (qText) {
+            const res = await drawUnicodeWrappedText(pdfPage, qText, unicodeFonts, {
+              x: x + pad,
+              yTop: qTop,
+              width: Math.max(16, el.width - pad * 2),
+              height: Math.max(fSize * 2, rowH * 0.55),
+              fontKey: qFontKey,
+              fontSize: fSize,
+              lineHeight: 1.25,
+              color: textCol,
+              align: "auto",
+              padding: 0,
+              ctx: { pageNumber: pg.page_number, elementId: el.id }
+            });
+            if (res.hasRtl) hasRtlText = true;
+          }
+          if (item.a) {
+            const res = await drawUnicodeWrappedText(pdfPage, String(item.a), unicodeFonts, {
+              x: x + pad,
+              yTop: qTop - fSize * 1.4,
+              width: Math.max(16, el.width - pad * 2),
+              height: Math.max(fSize * 2, rowH * 0.55),
+              fontKey: aFontKey,
+              fontSize: fSize,
+              lineHeight: 1.25,
+              color: textCol,
+              align: "auto",
+              padding: 0,
+              ctx: { pageNumber: pg.page_number, elementId: el.id }
+            });
+            if (res.hasRtl) hasRtlText = true;
+          } else {
+            pdfPage.drawLine({
+              start: { x: x + pad, y: qTop - fSize * 2.6 },
+              end: { x: x + el.width - pad, y: qTop - fSize * 2.6 },
+              thickness: 0.7,
+              color: hexToRgb("#B5AFA2")
+            });
+          }
+        }
+        continue;
+      }
+      if (el.element_type === "vocabulary_list") {
+        const entries = Array.isArray(c.entries) ? c.entries : [];
+        const text2 = entries.map((e) => `${e.word ?? ""}: ${e.definition ?? ""}`).join("\n");
+        const res = await drawUnicodeWrappedText(pdfPage, text2, unicodeFonts, {
+          x,
+          yTop,
+          width: el.width,
+          height: el.height,
+          fontKey: pickBaseFontKey(s.fontFamily, s.fontWeight, s.fontStyle),
+          fontSize: Number(s.fontSize ?? 12),
+          lineHeight: Number(s.lineHeight ?? 1.55),
+          color: parseHexColor(s.color ?? "#1F1D1A", "#1F1D1A").color,
+          align: s.textAlign ?? "auto",
+          padding: Number(s.padding ?? 12),
+          opacity,
+          ctx: { pageNumber: pg.page_number, elementId: el.id }
+        });
+        if (res.hasRtl) hasRtlText = true;
+        if (res.overflowed) {
+          warnings.push({
+            code: "text_overflow",
+            severity: "error",
+            pageNumber: pg.page_number,
+            elementId: el.id,
+            message: `p.${pg.page_number}: Vocabulary list exceeds its bounding box height.`
+          });
+        }
+        continue;
+      }
+      const text = String(c.text ?? "");
+      if (text) {
+        const fontKey = pickBaseFontKey(
+          s.fontFamily,
+          s.fontWeight ?? (el.element_type === "heading" ? "600" : "400"),
+          s.fontStyle
+        );
+        const textCol = parseHexColor(s.color ?? "#1F1D1A", "#1F1D1A").color;
+        const alignPref = s.textAlign ?? (hasRtlCharacters(text) ? "auto" : "left");
+        const res = await drawUnicodeWrappedText(pdfPage, text, unicodeFonts, {
+          x,
+          yTop,
+          width: el.width,
+          height: el.height,
+          fontKey,
+          fontSize: Number(s.fontSize ?? (el.element_type === "heading" ? 22 : 12)),
+          lineHeight: Number(s.lineHeight ?? 1.35),
+          color: textCol,
+          align: alignPref,
+          padding: Number(s.padding ?? 4),
+          opacity,
+          ctx: { pageNumber: pg.page_number, elementId: el.id }
+        });
+        if (res.hasRtl) hasRtlText = true;
+        if (res.overflowed) {
+          warnings.push({
+            code: "text_overflow",
+            severity: "error",
+            pageNumber: pg.page_number,
+            elementId: el.id,
+            message: `p.${pg.page_number}: Text in "${el.name || el.element_type}" overflows its box height (${res.lineCount} wrapped lines). Enlarge the box or shorten text.`
+          });
+        }
+      }
+    }
+    if (includeProofGuides) {
+      pdfPage.drawRectangle({
+        x: geom.bleedPt,
+        y: geom.bleedPt,
+        width: geom.trimWidthPt,
+        height: geom.trimHeightPt,
+        borderColor: rgb(0.8, 0.15, 0.15),
+        borderWidth: 0.6,
+        borderDashArray: [4, 3]
+      });
+      pdfPage.drawRectangle({
+        x: geom.bleedPt + geom.safeRectPt.x,
+        y: geom.pdfHeightPt - (geom.bleedPt + geom.safeRectPt.y + geom.safeRectPt.height),
+        width: geom.safeRectPt.width,
+        height: geom.safeRectPt.height,
+        borderColor: rgb(0.1, 0.55, 0.25),
+        borderWidth: 0.5,
+        borderDashArray: [3, 3]
+      });
+    }
+  }
+  if (unicodeFonts.unsupportedGlyphs.length > 0) {
+    throw new PdfUnsupportedTextError(unicodeFonts.unsupportedGlyphs);
+  }
+  const pdfBytes = await doc.save();
+  return {
+    pdfBytes,
+    fileSizeBytes: pdfBytes.length,
+    sha256: sha256Hex(pdfBytes),
+    pageCount: renderList.length,
+    widthIn: ptToIn(firstGeom.pdfWidthPt),
+    heightIn: ptToIn(firstGeom.pdfHeightPt),
+    embeddedImageCount,
+    skippedImageCount,
+    embeddedFonts: Array.from(unicodeFonts.embedded.keys()),
+    hasRtlText,
+    rulesetVersion: KDP_RULESET_METADATA.version,
+    warnings
+  };
+}
+async function generateCoverPdf(input) {
+  const spec = extractBookSpec(input.book);
+  const geometry = computeCoverWrapGeometry(spec, input.pageCountOverride);
+  const coverReport = validateCoverDesign({
+    spec,
+    elements: input.elements,
+    includeBarcodeZone: input.includeBarcodeZone,
+    pageCountOverride: input.pageCountOverride
+  });
+  const warnings = coverReport.issues.filter((i) => i.severity === "error" || i.severity === "warning").map((i) => ({
+    code: `cover_${i.category}`,
+    severity: i.severity,
+    elementId: i.elementId,
+    message: i.message
+  }));
+  const doc = await PDFDocument.create();
+  doc.setTitle(normalizeLineBreaks(`${input.book.title || "Book"} \u2014 Wraparound Cover`));
+  doc.setAuthor(normalizeLineBreaks(input.book.author_name || ""));
+  doc.setCreator("MyBoo Book Studio (Phase 8 Cover PDF Engine)");
+  doc.setProducer(`MyBoo Book Studio / pdf-lib + fontkit / ${KDP_RULESET_METADATA.version}`);
+  doc.setCreationDate(/* @__PURE__ */ new Date());
+  const unicodeFonts = createUnicodeFontBundle(doc);
+  let hasRtlText = false;
+  const imageCache = /* @__PURE__ */ new Map();
+  let embeddedImageCount = 0;
+  let skippedImageCount = 0;
+  const page = doc.addPage([geometry.fullWidthPt, geometry.fullHeightPt]);
+  page.setMediaBox(0, 0, geometry.fullWidthPt, geometry.fullHeightPt);
+  page.setBleedBox(0, 0, geometry.fullWidthPt, geometry.fullHeightPt);
+  page.setTrimBox(
+    geometry.edgeAllowancePt,
+    geometry.edgeAllowancePt,
+    geometry.fullWidthPt - geometry.edgeAllowancePt * 2,
+    geometry.trimHeightPt
+  );
+  const backBg = parseHexColor(input.backgroundSpec.back, "#FAF7F1");
+  const spineBg = parseHexColor(input.backgroundSpec.spine, "#1F1D1A");
+  const frontBg = parseHexColor(input.backgroundSpec.front, "#FAF7F1");
+  const spineStart = geometry.spineRectPt.x;
+  const spineEnd = geometry.spineRectPt.x + geometry.spineRectPt.width;
+  page.drawRectangle({ x: 0, y: 0, width: spineStart, height: geometry.fullHeightPt, color: backBg.color });
+  page.drawRectangle({ x: spineStart, y: 0, width: geometry.spineWidthPt, height: geometry.fullHeightPt, color: spineBg.color });
+  page.drawRectangle({ x: spineEnd, y: 0, width: geometry.fullWidthPt - spineEnd, height: geometry.fullHeightPt, color: frontBg.color });
+  const sortedEls = [...input.elements].filter((el) => el.visible !== false).sort((a, b) => a.z_index - b.z_index);
+  for (const el of sortedEls) {
+    const s = el.style ?? {};
+    const c = el.content ?? {};
+    const x = el.x;
+    const yTop = geometry.fullHeightPt - el.y;
+    const yBottom = yTop - el.height;
+    const opacity = typeof s.opacity === "number" ? Math.max(0, Math.min(1, s.opacity)) : 1;
+    if (el.element_type === "image") {
+      const asset = el.illustration_id ? input.imagesById?.get(el.illustration_id) : void 0;
+      if (asset) {
+        const img = await embedImageCached(doc, asset, imageCache, warnings, {
+          elementId: el.id,
+          widthPt: el.width,
+          heightPt: el.height
+        });
+        if (img) {
+          drawFittedImage(page, img, x, yBottom, el.width, el.height, s.objectFit ?? "contain", opacity);
+          embeddedImageCount += 1;
+        } else {
+          skippedImageCount += 1;
+        }
+      } else if (el.illustration_id) {
+        skippedImageCount += 1;
+      }
+      continue;
+    }
+    if (el.element_type === "shape") {
+      const bg = parseHexColor(s.backgroundColor, "#ffffff");
+      const bc = parseHexColor(s.borderColor, "#1F1D1A");
+      page.drawRectangle({
+        x,
+        y: yBottom,
+        width: el.width,
+        height: el.height,
+        color: bg?.color,
+        opacity: bg ? bg.opacity * opacity : void 0,
+        borderColor: bc?.color,
+        borderWidth: Number(s.borderWidth ?? 0) || void 0
+      });
+      continue;
+    }
+    if (el.zone === "spine") {
+      if (!geometry.spineTextAllowed) continue;
+      const txt2 = normalizeLineBreaks(String(c.text ?? "")).trim();
+      if (!txt2) continue;
+      const fontKey = pickBaseFontKey(s.fontFamily, s.fontWeight ?? "600", s.fontStyle);
+      const fSize = Math.max(5.5, Number(s.fontSize ?? 9));
+      const color = parseHexColor(s.color ?? "#FAF7F1", "#FAF7F1").color;
+      const centerX = geometry.spineRectPt.x + geometry.spineRectPt.width / 2;
+      const res = await drawRotatedUnicodeSpineLine(page, txt2, unicodeFonts, {
+        centerX,
+        yTop,
+        height: el.height,
+        fontKey,
+        fontSize: fSize,
+        color,
+        opacity,
+        ctx: { elementId: el.id }
+      });
+      if (res.hasRtl) hasRtlText = true;
+      continue;
+    }
+    const txt = String(c.text ?? "");
+    if (txt) {
+      const fontKey = pickBaseFontKey(
+        s.fontFamily,
+        s.fontWeight ?? (el.element_type === "heading" ? "700" : "400"),
+        s.fontStyle
+      );
+      const alignPref = s.textAlign ?? (hasRtlCharacters(txt) ? "auto" : "left");
+      const res = await drawUnicodeWrappedText(page, txt, unicodeFonts, {
+        x,
+        yTop,
+        width: el.width,
+        height: el.height,
+        fontKey,
+        fontSize: Number(s.fontSize ?? (el.element_type === "heading" ? 30 : 13)),
+        lineHeight: Number(s.lineHeight ?? 1.3),
+        color: parseHexColor(s.color ?? "#1F1D1A", "#1F1D1A").color,
+        align: alignPref,
+        padding: Number(s.padding ?? 4),
+        opacity,
+        ctx: { elementId: el.id }
+      });
+      if (res.hasRtl) hasRtlText = true;
+      if (res.overflowed) {
+        warnings.push({
+          code: "text_overflow",
+          severity: "error",
+          elementId: el.id,
+          message: `Cover element "${el.name || el.zone}" text overflows its bounding box.`
+        });
+      }
+    }
+  }
+  if (input.includeBarcodeZone && input.includeProofGuides) {
+    const bc = geometry.barcodeSafeRectPt;
+    page.drawRectangle({
+      x: bc.x,
+      y: geometry.fullHeightPt - (bc.y + bc.height),
+      width: bc.width,
+      height: bc.height,
+      color: rgb(1, 1, 1),
+      borderColor: rgb(0.2, 0.2, 0.2),
+      borderWidth: 0.7,
+      borderDashArray: [4, 3]
+    });
+    const monoFont = await unicodeFonts.getFont("mono");
+    page.drawText('KDP BARCODE ZONE (2.0" x 1.2")', {
+      x: bc.x + 10,
+      y: geometry.fullHeightPt - bc.y - bc.height / 2,
+      size: 7.5,
+      font: monoFont,
+      color: rgb(0.3, 0.3, 0.3)
+    });
+  }
+  if (input.includeProofGuides) {
+    page.drawRectangle({
+      x: geometry.edgeAllowancePt,
+      y: geometry.edgeAllowancePt,
+      width: geometry.fullWidthPt - geometry.edgeAllowancePt * 2,
+      height: geometry.trimHeightPt,
+      borderColor: rgb(0.85, 0.15, 0.15),
+      borderWidth: 0.6,
+      borderDashArray: [4, 3]
+    });
+    for (const foldX of [spineStart, spineEnd]) {
+      page.drawLine({
+        start: { x: foldX, y: 0 },
+        end: { x: foldX, y: geometry.fullHeightPt },
+        thickness: 0.6,
+        color: rgb(0.1, 0.45, 0.85),
+        dashArray: [5, 3]
+      });
+    }
+  }
+  if (unicodeFonts.unsupportedGlyphs.length > 0) {
+    throw new PdfUnsupportedTextError(unicodeFonts.unsupportedGlyphs);
+  }
+  const pdfBytes = await doc.save();
+  return {
+    pdfBytes,
+    fileSizeBytes: pdfBytes.length,
+    sha256: sha256Hex(pdfBytes),
+    pageCount: 1,
+    widthIn: geometry.fullWidthIn,
+    heightIn: geometry.fullHeightIn,
+    embeddedImageCount,
+    skippedImageCount,
+    embeddedFonts: Array.from(unicodeFonts.embedded.keys()),
+    hasRtlText,
+    rulesetVersion: KDP_RULESET_METADATA.version,
+    warnings,
+    geometry
+  };
+}
+
 // server/app.ts
-var planPageIdParamSchema = z5.string().trim().min(1).max(120);
+var planPageIdParamSchema = z7.string().trim().min(1).max(120);
 function isAllowedOrigin(origin, host, appUrl) {
   if (!origin) return true;
   try {
@@ -3424,6 +6339,7 @@ function createApiApp(deps = {}) {
   const getClient = deps.createClient ?? createUserSupabaseClient;
   const getTextProvider = deps.textProviderFactory ?? createConfiguredTextProvider;
   const getImageProvider = deps.imageProviderFactory ?? createConfiguredImageProvider;
+  const getQcAdvisor = deps.qcAdvisorFactory ?? createConfiguredQcAdvisor;
   app.set("trust proxy", 1);
   app.disable("x-powered-by");
   app.use((req, res, next) => {
@@ -3447,7 +6363,7 @@ function createApiApp(deps = {}) {
   const defaultJsonParser = express.json({ limit: "2mb" });
   const uploadJsonParser = express.json({ limit: "22mb" });
   app.use((req, res, next) => {
-    if (req.method === "POST" && /^\/api\/books\/[^/]+\/illustrations\/upload$/.test(req.path)) {
+    if (req.method === "POST" && (/^\/api\/books\/[^/]+\/illustrations\/upload$/.test(req.path) || req.path === "/api/exports/local-pdf")) {
       next();
       return;
     }
@@ -4830,10 +7746,10 @@ function createApiApp(deps = {}) {
     if (!client.storage || typeof client.storage.from !== "function") return rows;
     return Promise.all(
       rows.map(async (row) => {
-        const path2 = typeof row.storage_path === "string" ? row.storage_path : "";
-        if (!path2) return { ...row, signed_url: null };
+        const path3 = typeof row.storage_path === "string" ? row.storage_path : "";
+        if (!path3) return { ...row, signed_url: null };
         try {
-          const { data } = await client.storage.from(bucket).createSignedUrl(path2, 3600);
+          const { data } = await client.storage.from(bucket).createSignedUrl(path3, 3600);
           return { ...row, signed_url: data?.signedUrl ?? null };
         } catch {
           return { ...row, signed_url: null };
@@ -5196,7 +8112,7 @@ function createApiApp(deps = {}) {
           return;
         }
       }
-      let versionGroupId = crypto2.randomUUID();
+      let versionGroupId = crypto3.randomUUID();
       let nextVersion = 1;
       if (parsed.data.parent_illustration_id) {
         const { data: parent } = await client.from("illustrations").select("id, version_group_id, version_number").eq("id", parsed.data.parent_illustration_id).eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
@@ -5373,7 +8289,7 @@ function createApiApp(deps = {}) {
         }
         charRefRow = cr;
       }
-      let versionGroupId = crypto2.randomUUID();
+      let versionGroupId = crypto3.randomUUID();
       let nextVersion = 1;
       let referenceImage = null;
       const liveCfg = getServerConfig();
@@ -5878,7 +8794,7 @@ function createApiApp(deps = {}) {
     for (let i = 0; i < parsed.data.elements.length; i += 1) {
       const el = parsed.data.elements[i];
       const { data: savedEl } = await client.from("page_elements").insert({
-        id: el.id ?? crypto2.randomUUID(),
+        id: el.id ?? crypto3.randomUUID(),
         page_id: page.id,
         book_id: idParsed.data,
         user_id: req.user.id,
@@ -6064,7 +8980,7 @@ function createApiApp(deps = {}) {
       }
       const normalizedEls = parsed.data.elements.map((el, idx) => ({
         ...el,
-        id: el.id ?? crypto2.randomUUID(),
+        id: el.id ?? crypto3.randomUUID(),
         z_index: Number.isInteger(el.z_index) ? el.z_index : idx
       }));
       const geom = getPageGeometryPt(
@@ -6350,6 +9266,1057 @@ function createApiApp(deps = {}) {
     }
     res.json({ ok: true });
   });
+  const localPdfRequestSchema = z7.object({
+    export_type: z7.enum(["interior_pdf", "cover_pdf"]),
+    include_proof_guides: z7.boolean().optional().default(false),
+    page_count_override: z7.number().int().min(24).max(828).nullable().optional(),
+    book: z7.object({
+      title: z7.string().trim().min(1).max(200),
+      subtitle: z7.string().max(300).optional(),
+      description: z7.string().max(2e3).optional(),
+      author_name: z7.string().max(160).optional(),
+      publisher_name: z7.string().max(160).optional(),
+      keywords: z7.array(z7.string().max(80)).max(20).optional(),
+      book_format: z7.enum(["paperback", "hardcover", "ebook"]),
+      interior_type: z7.enum(["black_and_white", "standard_color", "premium_color"]),
+      paper_type: z7.enum(["white", "cream"]),
+      ink_type: z7.enum(["black", "color"]),
+      trim_size: z7.string().min(1).max(40),
+      target_page_count: z7.number().int().min(24).max(828),
+      bleed_config: z7.enum(["no_bleed", "bleed"])
+    }),
+    pages: z7.array(
+      z7.object({
+        id: z7.string().min(1).max(120),
+        page_number: z7.number().int().min(1).max(828),
+        title: z7.string().max(200).optional(),
+        bleed_enabled: z7.boolean().nullable().optional(),
+        background_spec: z7.record(z7.string(), z7.unknown()).nullable().optional()
+      })
+    ).max(828).optional().default([]),
+    elementsByPage: z7.record(z7.string(), z7.array(z7.record(z7.string(), z7.unknown()))).optional().default({}),
+    cover: z7.object({
+      background_spec: coverBackgroundSchema.optional(),
+      elements: z7.array(coverElementSchema).max(120).optional(),
+      include_barcode_zone: z7.boolean().optional()
+    }).optional(),
+    images: z7.array(
+      z7.object({
+        id: z7.string().min(1).max(120),
+        mimeType: z7.string().min(1).max(80),
+        base64: z7.string().min(1).max(15e6),
+        widthPx: z7.number().int().positive().nullable().optional(),
+        heightPx: z7.number().int().positive().nullable().optional(),
+        title: z7.string().max(160).optional()
+      })
+    ).max(40).optional().default([])
+  }).strict();
+  function slugifyExportFileName(title, exportType, versionNumber) {
+    const clean = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48);
+    const kind = exportType === "cover_pdf" ? "cover" : "interior";
+    return `${clean || "myboo-book"}-${kind}-v${versionNumber}.pdf`;
+  }
+  function bookToKdpSpec(book) {
+    return {
+      book_format: book.book_format || "paperback",
+      interior_type: book.interior_type || "black_and_white",
+      paper_type: book.paper_type || "white",
+      ink_type: book.ink_type || "black",
+      trim_size: typeof book.trim_size === "string" ? book.trim_size : "8.5x11",
+      target_page_count: Number(book.target_page_count) || 80,
+      bleed_config: book.bleed_config || "no_bleed"
+    };
+  }
+  function bookToPdfInput(book) {
+    return {
+      title: typeof book.title === "string" ? book.title : "Untitled Book",
+      subtitle: typeof book.subtitle === "string" ? book.subtitle : "",
+      author_name: typeof book.author_name === "string" ? book.author_name : "",
+      publisher_name: typeof book.publisher_name === "string" ? book.publisher_name : "",
+      keywords: Array.isArray(book.keywords) ? book.keywords : [],
+      ...bookToKdpSpec(book)
+    };
+  }
+  async function loadSignedIllustrationRows(client, bookId) {
+    const { data: illustrations } = await client.from("illustrations").select("*").eq("book_id", bookId).order("created_at", { ascending: false });
+    const rows = Array.isArray(illustrations) ? illustrations : [];
+    const results = [];
+    for (const row of rows) {
+      let signedUrl = null;
+      if (typeof row.storage_path === "string" && row.storage_path) {
+        const { data: signed } = await client.storage.from(cfg.assetsBucket).createSignedUrl(row.storage_path, 3600);
+        signedUrl = signed?.signedUrl ?? null;
+      }
+      results.push({ ...row, signed_url: signedUrl });
+    }
+    return results;
+  }
+  async function downloadImagesById(client, bookId, neededIds) {
+    const map = /* @__PURE__ */ new Map();
+    if (neededIds.size === 0) return map;
+    const { data: rows } = await client.from("illustrations").select("id, storage_path, mime_type, width_px, height_px, title").eq("book_id", bookId).in("id", Array.from(neededIds));
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (!row?.storage_path) continue;
+      const { data: blob, error } = await client.storage.from(cfg.assetsBucket).download(row.storage_path);
+      if (error || !blob) continue;
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      map.set(row.id, {
+        id: row.id,
+        mimeType: typeof row.mime_type === "string" ? row.mime_type : "application/octet-stream",
+        bytes,
+        widthPx: typeof row.width_px === "number" ? row.width_px : null,
+        heightPx: typeof row.height_px === "number" ? row.height_px : null,
+        title: typeof row.title === "string" ? row.title : void 0
+      });
+    }
+    return map;
+  }
+  app.get("/api/books/:id/cover", auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { data: book, error: bookError } = await client.from("books").select("*").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+    if (bookError || !book) {
+      res.status(404).json({ error: "not_found", message: "Book not found." });
+      return;
+    }
+    const [{ data: cover }, { count: pageCount }, illustrations] = await Promise.all([
+      client.from("book_covers").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle(),
+      client.from("book_pages").select("id", { count: "exact", head: true }).eq("book_id", idParsed.data).eq("user_id", req.user.id),
+      loadSignedIllustrationRows(client, idParsed.data)
+    ]);
+    const spec = bookToKdpSpec(book);
+    const pageCountOverride = cover && typeof cover.page_count_override === "number" ? cover.page_count_override : null;
+    const geometry = computeCoverWrapGeometry(spec, pageCountOverride);
+    const defaultElements = createDefaultCoverElements(
+      {
+        title: book.title,
+        subtitle: book.subtitle ?? "",
+        description: book.description ?? "",
+        author_name: book.author_name ?? "",
+        publisher_name: book.publisher_name ?? ""
+      },
+      geometry
+    );
+    const elementsForReport = cover?.elements ?? defaultElements;
+    const validationReport = validateCoverDesign({
+      spec,
+      elements: elementsForReport,
+      includeBarcodeZone: cover ? Boolean(cover.include_barcode_zone) : true,
+      pageCountOverride
+    });
+    res.json({
+      cover: cover ?? null,
+      geometry,
+      validationReport,
+      illustrations,
+      defaultElements,
+      actualPageCount: pageCount ?? 0
+    });
+  });
+  app.put("/api/books/:id/cover", writeLimiter, auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const parsed = coverSaveSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "validation_failed", issues: parsed.error.flatten().fieldErrors });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { data: book, error: bookError } = await client.from("books").select("*").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+    if (bookError || !book) {
+      res.status(404).json({ error: "not_found", message: "Book not found." });
+      return;
+    }
+    const elementsToSave = parsed.data.elements ?? [];
+    const referencedIllustrationIds = Array.from(
+      new Set(
+        elementsToSave.map((el) => el.illustration_id).filter((id) => typeof id === "string" && id.length > 0)
+      )
+    );
+    if (referencedIllustrationIds.length > 0) {
+      const { data: validIlls, error: illErr } = await client.from("illustrations").select("id").eq("book_id", idParsed.data).eq("user_id", req.user.id).in("id", referencedIllustrationIds);
+      const validIds = new Set((validIlls ?? []).map((r) => r.id));
+      if (illErr || referencedIllustrationIds.some((id) => !validIds.has(id))) {
+        res.status(404).json({
+          error: "illustration_not_found",
+          message: "One or more referenced illustrations do not belong to this book."
+        });
+        return;
+      }
+    }
+    const spec = bookToKdpSpec(book);
+    const { data: existingCover } = await client.from("book_covers").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+    const effectiveElements = parsed.data.elements ?? existingCover?.elements ?? createDefaultCoverElements(
+      {
+        title: book.title,
+        subtitle: book.subtitle ?? "",
+        description: book.description ?? "",
+        author_name: book.author_name ?? "",
+        publisher_name: book.publisher_name ?? ""
+      },
+      computeCoverWrapGeometry(spec, parsed.data.page_count_override ?? existingCover?.page_count_override ?? null)
+    );
+    const effectiveBarcode = parsed.data.include_barcode_zone ?? (existingCover ? Boolean(existingCover.include_barcode_zone) : true);
+    const effectivePageOverride = parsed.data.page_count_override !== void 0 ? parsed.data.page_count_override : existingCover?.page_count_override ?? null;
+    const validationReport = validateCoverDesign({
+      spec,
+      elements: effectiveElements,
+      includeBarcodeZone: effectiveBarcode,
+      pageCountOverride: effectivePageOverride
+    });
+    const rpcPayload = {
+      validation_report: validationReport
+    };
+    if (parsed.data.title !== void 0) rpcPayload.title = parsed.data.title;
+    if (parsed.data.finish !== void 0) rpcPayload.finish = parsed.data.finish;
+    if (parsed.data.background_spec !== void 0) rpcPayload.background_spec = parsed.data.background_spec;
+    if (parsed.data.elements !== void 0) rpcPayload.elements = parsed.data.elements;
+    if (parsed.data.page_count_override !== void 0) {
+      rpcPayload.page_count_override = parsed.data.page_count_override;
+    }
+    if (parsed.data.include_barcode_zone !== void 0) {
+      rpcPayload.include_barcode_zone = parsed.data.include_barcode_zone;
+    }
+    const { data: saved, error: saveError } = await client.rpc("save_book_cover", {
+      p_book_id: idParsed.data,
+      p_expected_revision: parsed.data.expected_revision ?? null,
+      p_payload: rpcPayload
+    });
+    if (saveError) {
+      const code = String(saveError.code ?? "");
+      const msg = String(saveError.message ?? "");
+      if (code === "40001" || /revision conflict/i.test(msg)) {
+        const { data: latest } = await client.from("book_covers").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+        res.status(409).json({
+          error: "revision_conflict",
+          message: "This cover was updated in another session. Review the latest version before saving.",
+          currentCover: latest ?? null
+        });
+        return;
+      }
+      if (code === "P0002") {
+        res.status(404).json({ error: "not_found", message: "Book not found." });
+        return;
+      }
+      res.status(500).json({ error: "save_failed", message: "Could not save cover." });
+      return;
+    }
+    res.json({
+      cover: saved,
+      validationReport,
+      geometry: computeCoverWrapGeometry(spec, effectivePageOverride)
+    });
+  });
+  app.get("/api/books/:id/cover/versions", auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { data, error } = await client.from("cover_versions").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).order("version_number", { ascending: false });
+    if (error) {
+      res.status(500).json({ error: "query_failed" });
+      return;
+    }
+    res.json({ versions: data ?? [] });
+  });
+  app.post("/api/books/:id/cover/versions", writeLimiter, auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const parsed = coverVersionCreateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "validation_failed", issues: parsed.error.flatten().fieldErrors });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { data, error } = await client.rpc("create_cover_version", {
+      p_book_id: idParsed.data,
+      p_label: parsed.data.label,
+      p_summary: parsed.data.summary ?? "",
+      p_version_kind: parsed.data.version_kind ?? "manual"
+    });
+    if (error || !data) {
+      res.status(404).json({ error: "create_failed", message: error?.message || "Cover not found." });
+      return;
+    }
+    res.status(201).json({ version: data });
+  });
+  app.post(
+    "/api/books/:id/cover/versions/:versionId/restore",
+    writeLimiter,
+    auth,
+    async (req, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const verParsed = uuidParamSchema.safeParse(req.params.versionId);
+      if (!idParsed.success || !verParsed.success) {
+        res.status(400).json({ error: "invalid_id" });
+        return;
+      }
+      const client = getClient(req.accessToken);
+      if (!client) {
+        res.status(503).json({ error: "supabase_not_configured" });
+        return;
+      }
+      const { data, error } = await client.rpc("restore_cover_version", {
+        p_book_id: idParsed.data,
+        p_version_id: verParsed.data
+      });
+      if (error || !data) {
+        res.status(404).json({ error: "restore_failed", message: error?.message || "Cover version not found." });
+        return;
+      }
+      res.json(data);
+    }
+  );
+  app.get("/api/books/:id/exports", auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { data: book } = await client.from("books").select("id").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+    if (!book) {
+      res.status(404).json({ error: "not_found", message: "Book not found." });
+      return;
+    }
+    const { data: rows, error } = await client.from("exports").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).order("created_at", { ascending: false });
+    if (error) {
+      res.status(500).json({ error: "query_failed" });
+      return;
+    }
+    const exportsWithUrls = [];
+    for (const row of Array.isArray(rows) ? rows : []) {
+      let signedUrl = null;
+      if (row.status === "completed" && typeof row.storage_path === "string" && row.storage_path) {
+        const { data: signed } = await client.storage.from(cfg.exportsBucket).createSignedUrl(row.storage_path, 3600);
+        signedUrl = signed?.signedUrl ?? null;
+      }
+      exportsWithUrls.push({ ...row, signed_url: signedUrl });
+    }
+    res.json({ exports: exportsWithUrls });
+  });
+  app.post("/api/books/:id/exports", writeLimiter, auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const parsed = pdfExportRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "validation_failed", issues: parsed.error.flatten().fieldErrors });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { data: book, error: bookError } = await client.from("books").select("*").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+    if (bookError || !book) {
+      res.status(404).json({ error: "not_found", message: "Book not found." });
+      return;
+    }
+    const { export_type, include_proof_guides, page_count_override } = parsed.data;
+    const { data: prevExports } = await client.from("exports").select("version_number").eq("book_id", idParsed.data).eq("user_id", req.user.id).eq("export_type", export_type).order("version_number", { ascending: false }).limit(1);
+    const nextVersion = (prevExports?.[0]?.version_number ?? 0) + 1;
+    const fileName = slugifyExportFileName(book.title, export_type, nextVersion);
+    const storagePath = `${req.user.id}/${idParsed.data}/exports/${export_type}-v${nextVersion}.pdf`;
+    try {
+      let result;
+      let createdFromRevision = null;
+      if (export_type === "interior_pdf") {
+        const { data: pages } = await client.from("book_pages").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).order("page_number", { ascending: true });
+        const { data: elements } = await client.from("page_elements").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).order("z_index", { ascending: true });
+        const elementsByPage = {};
+        const neededIds = /* @__PURE__ */ new Set();
+        for (const el of Array.isArray(elements) ? elements : []) {
+          const pid = String(el.page_id ?? "");
+          if (!elementsByPage[pid]) elementsByPage[pid] = [];
+          elementsByPage[pid].push(el);
+          if (typeof el.illustration_id === "string" && el.illustration_id) {
+            neededIds.add(el.illustration_id);
+          }
+        }
+        const imagesById = await downloadImagesById(client, idParsed.data, neededIds);
+        result = await generateInteriorPdf({
+          book: bookToPdfInput(book),
+          pages: Array.isArray(pages) ? pages : [],
+          elementsByPage,
+          imagesById,
+          includeProofGuides: include_proof_guides
+        });
+      } else {
+        const { data: cover } = await client.from("book_covers").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+        const spec = bookToKdpSpec(book);
+        const effOverride = page_count_override ?? cover?.page_count_override ?? null;
+        const geom = computeCoverWrapGeometry(spec, effOverride);
+        const bgSpec = cover?.background_spec ?? {
+          front: "#FAF7F1",
+          spine: "#1F1D1A",
+          back: "#FAF7F1"
+        };
+        const coverElements = Array.isArray(cover?.elements) && cover.elements.length > 0 ? cover.elements : createDefaultCoverElements(
+          {
+            title: book.title,
+            subtitle: book.subtitle ?? "",
+            description: book.description ?? "",
+            author_name: book.author_name ?? "",
+            publisher_name: book.publisher_name ?? ""
+          },
+          geom
+        );
+        createdFromRevision = typeof cover?.revision_number === "number" ? cover.revision_number : null;
+        const neededIds = /* @__PURE__ */ new Set();
+        for (const el of coverElements) {
+          if (typeof el.illustration_id === "string" && el.illustration_id) {
+            neededIds.add(el.illustration_id);
+          }
+        }
+        const imagesById = await downloadImagesById(client, idParsed.data, neededIds);
+        result = await generateCoverPdf({
+          book: bookToPdfInput(book),
+          backgroundSpec: bgSpec,
+          elements: coverElements,
+          includeBarcodeZone: cover ? Boolean(cover.include_barcode_zone) : true,
+          pageCountOverride: effOverride,
+          imagesById,
+          includeProofGuides: include_proof_guides
+        });
+      }
+      const { error: uploadError } = await client.storage.from(cfg.exportsBucket).upload(storagePath, result.pdfBytes, {
+        contentType: "application/pdf",
+        upsert: true
+      });
+      if (uploadError) {
+        res.status(502).json({
+          error: "storage_upload_failed",
+          message: "Generated PDF could not be uploaded to private export storage."
+        });
+        return;
+      }
+      const { data: inserted, error: insertError } = await client.from("exports").insert({
+        book_id: idParsed.data,
+        user_id: req.user.id,
+        export_type,
+        version_number: nextVersion,
+        file_name: fileName,
+        storage_path: storagePath,
+        page_count: result.pageCount,
+        trim_size: book.trim_size,
+        file_size_bytes: result.fileSizeBytes,
+        checksum_sha256: result.sha256,
+        ruleset_version: result.rulesetVersion,
+        created_from_revision: createdFromRevision,
+        validation_report: {
+          warnings: result.warnings,
+          width_in: result.widthIn,
+          height_in: result.heightIn,
+          embedded_image_count: result.embeddedImageCount,
+          skipped_image_count: result.skippedImageCount,
+          include_proof_guides
+        },
+        status: "completed"
+      }).select("*").single();
+      if (insertError || !inserted) {
+        res.status(500).json({ error: "record_failed", message: "PDF uploaded but export record could not be saved." });
+        return;
+      }
+      const { data: signed } = await client.storage.from(cfg.exportsBucket).createSignedUrl(storagePath, 3600);
+      await client.from("project_activities").insert({
+        book_id: idParsed.data,
+        user_id: req.user.id,
+        action: export_type === "cover_pdf" ? "Cover PDF exported" : "Interior PDF exported",
+        summary: `Generated ${fileName} (${result.pageCount} page${result.pageCount === 1 ? "" : "s"}, ${Math.round(result.fileSizeBytes / 1024)} KB)`,
+        metadata: { export_id: inserted.id, version_number: nextVersion, sha256: result.sha256 }
+      });
+      res.status(201).json({
+        exportRecord: { ...inserted, signed_url: signed?.signedUrl ?? null },
+        signedUrl: signed?.signedUrl ?? null,
+        warnings: result.warnings
+      });
+    } catch (err) {
+      if (err instanceof PdfUnsupportedTextError) {
+        res.status(422).json({
+          error: "unsupported_glyphs",
+          message: err.message,
+          glyphs: err.glyphs
+        });
+        return;
+      }
+      res.status(500).json({
+        error: "pdf_generation_failed",
+        message: err instanceof Error ? err.message : "PDF generation failed."
+      });
+    }
+  });
+  app.delete("/api/books/:id/exports/:exportId", writeLimiter, auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    const expParsed = uuidParamSchema.safeParse(req.params.exportId);
+    if (!idParsed.success || !expParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { data: existing } = await client.from("exports").select("id, storage_path").eq("id", expParsed.data).eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+    if (!existing) {
+      res.status(404).json({ error: "not_found", message: "Export not found." });
+      return;
+    }
+    if (existing.storage_path) {
+      await client.storage.from(cfg.exportsBucket).remove([existing.storage_path]);
+    }
+    const { error } = await client.from("exports").delete().eq("id", expParsed.data).eq("book_id", idParsed.data).eq("user_id", req.user.id);
+    if (error) {
+      res.status(500).json({ error: "delete_failed" });
+      return;
+    }
+    res.json({ ok: true });
+  });
+  app.post("/api/exports/local-pdf", uploadJsonParser, writeLimiter, async (req, res) => {
+    const isSupabaseActive = deps.supabaseConfigured !== void 0 ? deps.supabaseConfigured : buildPublicStatus(cfg).supabase.configured;
+    if (isSupabaseActive) {
+      res.status(403).json({
+        error: "local_export_disabled",
+        message: "Unauthenticated local PDF export is disabled when Supabase is configured. Use POST /api/books/:id/exports."
+      });
+      return;
+    }
+    const parsed = localPdfRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "validation_failed", issues: parsed.error.flatten().fieldErrors });
+      return;
+    }
+    const { export_type, include_proof_guides, page_count_override, book, pages, elementsByPage, cover, images } = parsed.data;
+    const imagesById = /* @__PURE__ */ new Map();
+    for (const img of images) {
+      try {
+        const bytes = new Uint8Array(Buffer.from(img.base64, "base64"));
+        imagesById.set(img.id, {
+          id: img.id,
+          mimeType: img.mimeType,
+          bytes,
+          widthPx: img.widthPx ?? null,
+          heightPx: img.heightPx ?? null,
+          title: img.title
+        });
+      } catch {
+      }
+    }
+    try {
+      let result;
+      if (export_type === "interior_pdf") {
+        result = await generateInteriorPdf({
+          book,
+          pages,
+          elementsByPage,
+          imagesById,
+          includeProofGuides: include_proof_guides
+        });
+      } else {
+        const geom = computeCoverWrapGeometry(
+          {
+            book_format: book.book_format,
+            interior_type: book.interior_type,
+            paper_type: book.paper_type,
+            ink_type: book.ink_type,
+            trim_size: book.trim_size,
+            target_page_count: book.target_page_count,
+            bleed_config: book.bleed_config
+          },
+          page_count_override ?? null
+        );
+        const bgSpec = cover?.background_spec ?? {
+          front: "#FAF7F1",
+          spine: "#1F1D1A",
+          back: "#FAF7F1"
+        };
+        const coverElements = cover?.elements && cover.elements.length > 0 ? cover.elements : createDefaultCoverElements(
+          {
+            title: book.title,
+            subtitle: book.subtitle ?? "",
+            description: book.description ?? "",
+            author_name: book.author_name ?? "",
+            publisher_name: book.publisher_name ?? ""
+          },
+          geom
+        );
+        result = await generateCoverPdf({
+          book,
+          backgroundSpec: bgSpec,
+          elements: coverElements,
+          includeBarcodeZone: cover?.include_barcode_zone ?? true,
+          pageCountOverride: page_count_override ?? null,
+          imagesById,
+          includeProofGuides: include_proof_guides
+        });
+      }
+      const fileName = slugifyExportFileName(book.title, export_type, 1);
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+      res.setHeader("X-MyBoo-Export-Sha256", result.sha256);
+      res.setHeader("X-MyBoo-Export-Page-Count", String(result.pageCount));
+      res.setHeader("X-MyBoo-Export-Width-In", String(result.widthIn));
+      res.setHeader("X-MyBoo-Export-Height-In", String(result.heightIn));
+      res.setHeader("X-MyBoo-Export-Ruleset", result.rulesetVersion);
+      res.setHeader("X-MyBoo-Export-Filename", fileName);
+      res.setHeader(
+        "X-MyBoo-Export-Warnings",
+        encodeURIComponent(JSON.stringify(result.warnings.slice(0, 20)))
+      );
+      res.setHeader(
+        "Access-Control-Expose-Headers",
+        "X-MyBoo-Export-Sha256, X-MyBoo-Export-Page-Count, X-MyBoo-Export-Width-In, X-MyBoo-Export-Height-In, X-MyBoo-Export-Ruleset, X-MyBoo-Export-Filename, X-MyBoo-Export-Warnings"
+      );
+      res.status(200).send(Buffer.from(result.pdfBytes));
+    } catch (err) {
+      if (err instanceof PdfUnsupportedTextError) {
+        res.status(422).json({
+          error: "unsupported_glyphs",
+          message: err.message,
+          glyphs: err.glyphs
+        });
+        return;
+      }
+      res.status(500).json({
+        error: "pdf_generation_failed",
+        message: err instanceof Error ? err.message : "PDF generation failed."
+      });
+    }
+  });
+  const fingerprintParamSchema = z7.string().trim().min(3).max(240);
+  function parseProfileRow(row) {
+    if (!row) return { ...BUILT_IN_QC_PROFILES.kdp_print_strict };
+    const candidate = {
+      ...resolveQcProfile(row.profile_id),
+      ...row.config ?? {},
+      ...row.profile_id ? { profile_id: row.profile_id } : {},
+      ...row.profile_name ? { profile_name: row.profile_name } : {}
+    };
+    const parsed = qcProfileConfigSchema.safeParse(candidate);
+    return parsed.success ? parsed.data : resolveQcProfile(row.profile_id);
+  }
+  app.get("/api/books/:id/qc/overview", auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { data: book, error: bookErr } = await client.from("books").select("id, title").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+    if (bookErr || !book) {
+      res.status(404).json({ error: "not_found", message: "Book not found." });
+      return;
+    }
+    const [{ data: profileRow }, { data: reports }, { data: states }, { data: suggestions }] = await Promise.all([
+      client.from("qc_profiles").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle(),
+      client.from("validation_reports").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).order("created_at", { ascending: false }).limit(30),
+      client.from("qc_finding_states").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id),
+      client.from("qc_suggestions").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).order("created_at", { ascending: false }).limit(60)
+    ]);
+    const advisor = getQcAdvisor();
+    res.json({
+      profile: parseProfileRow(profileRow),
+      builtInProfiles: Object.values(BUILT_IN_QC_PROFILES),
+      latestReport: Array.isArray(reports) && reports.length > 0 ? reports[0] : null,
+      history: Array.isArray(reports) ? reports : [],
+      findingStates: Array.isArray(states) ? states : [],
+      suggestions: Array.isArray(suggestions) ? suggestions : [],
+      aiAdvisor: {
+        provider: advisor.name,
+        model: advisor.model,
+        configured: advisor.isConfigured()
+      }
+    });
+  });
+  app.put("/api/books/:id/qc/profile", writeLimiter, auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const parsed = qcProfileConfigSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "validation_failed", issues: parsed.error.flatten().fieldErrors });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { data: book } = await client.from("books").select("id").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+    if (!book) {
+      res.status(404).json({ error: "not_found", message: "Book not found." });
+      return;
+    }
+    const { data: saved, error } = await client.from("qc_profiles").upsert(
+      {
+        book_id: idParsed.data,
+        user_id: req.user.id,
+        profile_id: parsed.data.profile_id,
+        profile_name: parsed.data.profile_name,
+        config: parsed.data
+      },
+      { onConflict: "book_id" }
+    ).select("*").single();
+    if (error || !saved) {
+      res.status(500).json({ error: "save_failed", message: "Could not save QC profile." });
+      return;
+    }
+    res.json({ profile: parseProfileRow(saved) });
+  });
+  app.post("/api/books/:id/qc/run", writeLimiter, auth, async (req, res) => {
+    const idParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!idParsed.success) {
+      res.status(400).json({ error: "invalid_id" });
+      return;
+    }
+    const bodyParsed = qcRunRequestSchema.safeParse(req.body ?? {});
+    if (!bodyParsed.success) {
+      res.status(400).json({ error: "validation_failed", issues: bodyParsed.error.flatten().fieldErrors });
+      return;
+    }
+    const client = getClient(req.accessToken);
+    if (!client) {
+      res.status(503).json({ error: "supabase_not_configured" });
+      return;
+    }
+    const { data: book, error: bookErr } = await client.from("books").select("*").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+    if (bookErr || !book) {
+      res.status(404).json({ error: "not_found", message: "Book not found." });
+      return;
+    }
+    const [
+      { data: profileRow },
+      { data: findingStates },
+      { data: researchRows },
+      { data: planRow },
+      { data: continuityRow },
+      { data: visualRefRows },
+      { data: draftRows },
+      { data: illustrationRows },
+      { data: pageRows },
+      { data: elementRows },
+      { data: coverRow }
+    ] = await Promise.all([
+      client.from("qc_profiles").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle(),
+      client.from("qc_finding_states").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id),
+      client.from("research_records").select("id, title, source_type, source_url, verification_status, summary").eq("book_id", idParsed.data).eq("user_id", req.user.id),
+      client.from("book_plans").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle(),
+      client.from("book_continuity").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle(),
+      client.from("character_visual_references").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id),
+      client.from("writer_drafts").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id),
+      client.from("illustrations").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id),
+      client.from("book_pages").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).order("page_number", { ascending: true }),
+      client.from("page_elements").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).order("z_index", { ascending: true }),
+      client.from("book_covers").select("*").eq("book_id", idParsed.data).eq("user_id", req.user.id).maybeSingle()
+    ]);
+    let activeProfile = bodyParsed.data.profile_id ? resolveQcProfile(bodyParsed.data.profile_id) : parseProfileRow(profileRow);
+    if (bodyParsed.data.profile_override) {
+      const merged = qcProfileConfigSchema.safeParse({
+        ...activeProfile,
+        ...bodyParsed.data.profile_override
+      });
+      if (merged.success) activeProfile = merged.data;
+    }
+    const elementsByPage = /* @__PURE__ */ new Map();
+    for (const el of Array.isArray(elementRows) ? elementRows : []) {
+      const pid = String(el.page_id ?? "");
+      if (!elementsByPage.has(pid)) elementsByPage.set(pid, []);
+      elementsByPage.get(pid).push(el);
+    }
+    const pages = (Array.isArray(pageRows) ? pageRows : []).map((p) => ({
+      id: String(p.id),
+      page_number: Number(p.page_number ?? 1),
+      title: String(p.title ?? "Untitled Page"),
+      page_type: p.page_type ?? null,
+      approval_status: p.approval_status ?? null,
+      bleed_enabled: typeof p.bleed_enabled === "boolean" ? p.bleed_enabled : null,
+      page_width_pt: typeof p.page_width_pt === "number" ? p.page_width_pt : null,
+      page_height_pt: typeof p.page_height_pt === "number" ? p.page_height_pt : null,
+      elements: elementsByPage.get(String(p.id)) ?? []
+    }));
+    const characters = Array.isArray(continuityRow?.characters) ? continuityRow.characters : [];
+    const cover = coverRow ? {
+      id: String(coverRow.id),
+      title: coverRow.title ?? null,
+      finish: coverRow.finish ?? null,
+      elements: Array.isArray(coverRow.elements) ? coverRow.elements : [],
+      include_barcode_zone: Boolean(coverRow.include_barcode_zone),
+      page_count_override: typeof coverRow.page_count_override === "number" ? coverRow.page_count_override : null
+    } : null;
+    const report = evaluateBookQuality({
+      book: {
+        id: String(book.id),
+        title: String(book.title ?? ""),
+        subtitle: book.subtitle ?? null,
+        author_name: book.author_name ?? null,
+        description: book.description ?? null,
+        book_format: book.book_format ?? "paperback",
+        interior_type: book.interior_type ?? "black_and_white",
+        paper_type: book.paper_type ?? "white",
+        ink_type: book.ink_type ?? "black",
+        trim_size: book.trim_size ?? "8.5x11",
+        target_page_count: Number(book.target_page_count ?? 80),
+        bleed_config: book.bleed_config ?? "no_bleed",
+        target_age_group: book.target_age_group ?? null,
+        language: book.language ?? "English",
+        status: book.status ?? null
+      },
+      research: Array.isArray(researchRows) ? researchRows : [],
+      plan: planRow ?? null,
+      characters,
+      visualRefs: Array.isArray(visualRefRows) ? visualRefRows : [],
+      drafts: Array.isArray(draftRows) ? draftRows : [],
+      illustrations: Array.isArray(illustrationRows) ? illustrationRows : [],
+      pages,
+      cover,
+      profile: activeProfile,
+      findingStates: Array.isArray(findingStates) ? findingStates : [],
+      unsupportedGlyphsChecker: (samples) => {
+        const hitMap = /* @__PURE__ */ new Map();
+        for (const s of samples) {
+          const misses = findUnsupportedGlyphs(s.text, "sans", {
+            pageNumber: s.pageNumber,
+            elementId: s.elementId
+          });
+          for (const m of misses) {
+            const prev = hitMap.get(m.codePoint);
+            if (prev) prev.count += m.count;
+            else hitMap.set(m.codePoint, { ...m });
+          }
+        }
+        return [...hitMap.values()];
+      }
+    });
+    const { data: persisted, error: rpcErr } = await client.rpc("record_validation_report", {
+      p_book_id: idParsed.data,
+      p_report: {
+        ruleset_version: report.rulesetVersion,
+        profile_id: report.profileId,
+        profile_config: report.profileConfig,
+        readiness_status: report.readinessStatus,
+        blocking_reasons: report.blockingReasons,
+        passed_count: report.passedCount,
+        warning_count: report.warningCount,
+        error_count: report.errorCount,
+        info_count: report.infoCount,
+        summary: report.summary,
+        findings: report.findings,
+        source_snapshot_meta: report.sourceSnapshotMeta
+      }
+    });
+    if (rpcErr || !persisted) {
+      res.status(500).json({
+        error: "qc_persist_failed",
+        message: "Quality check ran but immutable report history could not be saved."
+      });
+      return;
+    }
+    res.status(201).json({ report, historyEntry: persisted });
+  });
+  app.patch(
+    "/api/books/:id/qc/findings/:fingerprint",
+    writeLimiter,
+    auth,
+    async (req, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const fpParsed = fingerprintParamSchema.safeParse(decodeURIComponent(req.params.fingerprint ?? ""));
+      if (!idParsed.success || !fpParsed.success) {
+        res.status(400).json({ error: "invalid_params" });
+        return;
+      }
+      const parsed = qcFindingActionSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: "validation_failed", issues: parsed.error.flatten().fieldErrors });
+        return;
+      }
+      const client = getClient(req.accessToken);
+      if (!client) {
+        res.status(503).json({ error: "supabase_not_configured" });
+        return;
+      }
+      const { data: book } = await client.from("books").select("id").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+      if (!book) {
+        res.status(404).json({ error: "not_found", message: "Book not found." });
+        return;
+      }
+      const { data: saved, error } = await client.from("qc_finding_states").upsert(
+        {
+          book_id: idParsed.data,
+          user_id: req.user.id,
+          fingerprint: fpParsed.data,
+          status: parsed.data.status,
+          dismiss_reason: parsed.data.status === "dismissed" ? parsed.data.reason : "",
+          resolution_note: parsed.data.resolution_note ?? "",
+          finding_title: parsed.data.finding_title ?? "",
+          module: parsed.data.module ?? null,
+          severity: parsed.data.severity ?? null,
+          reviewed_at: parsed.data.status === "open" ? null : (/* @__PURE__ */ new Date()).toISOString()
+        },
+        { onConflict: "book_id,fingerprint" }
+      ).select("*").single();
+      if (error || !saved) {
+        res.status(500).json({ error: "save_failed", message: "Could not update finding status." });
+        return;
+      }
+      res.json({ findingState: saved });
+    }
+  );
+  app.post(
+    "/api/books/:id/qc/findings/:fingerprint/suggest",
+    aiGenerationLimiter,
+    auth,
+    async (req, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const fpParsed = fingerprintParamSchema.safeParse(decodeURIComponent(req.params.fingerprint ?? ""));
+      if (!idParsed.success || !fpParsed.success) {
+        res.status(400).json({ error: "invalid_params" });
+        return;
+      }
+      const parsed = qcSuggestRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: "validation_failed", issues: parsed.error.flatten().fieldErrors });
+        return;
+      }
+      const client = getClient(req.accessToken);
+      if (!client) {
+        res.status(503).json({ error: "supabase_not_configured" });
+        return;
+      }
+      const { data: book } = await client.from("books").select("id, title, target_age_group, language").eq("id", idParsed.data).eq("user_id", req.user.id).maybeSingle();
+      if (!book) {
+        res.status(404).json({ error: "not_found", message: "Book not found." });
+        return;
+      }
+      const advisor = getQcAdvisor();
+      if (!advisor.isConfigured()) {
+        res.status(503).json({
+          error: "provider_not_configured",
+          message: "No server-side AI provider key (GEMINI_API_KEY) is configured for QC suggestions."
+        });
+        return;
+      }
+      try {
+        const result = await advisor.suggestImprovement({
+          bookTitle: String(book.title ?? ""),
+          targetAgeGroup: String(book.target_age_group ?? "4\u20138"),
+          language: String(book.language ?? "English"),
+          module: parsed.data.module,
+          severity: parsed.data.severity,
+          findingTitle: parsed.data.finding_title,
+          findingMessage: parsed.data.finding_message,
+          contextExcerpt: parsed.data.context_excerpt
+        });
+        const { data: inserted, error: insertErr } = await client.from("qc_suggestions").insert({
+          book_id: idParsed.data,
+          user_id: req.user.id,
+          finding_fingerprint: fpParsed.data,
+          finding_title: parsed.data.finding_title,
+          module: parsed.data.module,
+          severity: parsed.data.severity,
+          status: "pending",
+          proposal: result.proposal,
+          provider: result.provider,
+          model: result.model,
+          decision_note: ""
+        }).select("*").single();
+        if (insertErr || !inserted) {
+          res.status(500).json({ error: "save_failed", message: "Suggestion generated but could not be saved." });
+          return;
+        }
+        res.status(201).json({ suggestion: inserted });
+      } catch (err) {
+        if (err instanceof WriterProviderError) {
+          res.status(err.statusCode).json({ error: err.code, message: err.message });
+          return;
+        }
+        res.status(502).json({
+          error: "suggestion_failed",
+          message: err instanceof Error ? err.message : "Could not generate improvement suggestion."
+        });
+      }
+    }
+  );
+  app.post(
+    "/api/books/:id/qc/suggestions/:suggestionId/review",
+    writeLimiter,
+    auth,
+    async (req, res) => {
+      const idParsed = uuidParamSchema.safeParse(req.params.id);
+      const sugParsed = uuidParamSchema.safeParse(req.params.suggestionId);
+      if (!idParsed.success || !sugParsed.success) {
+        res.status(400).json({ error: "invalid_id" });
+        return;
+      }
+      const parsed = qcSuggestionReviewSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: "validation_failed", issues: parsed.error.flatten().fieldErrors });
+        return;
+      }
+      const client = getClient(req.accessToken);
+      if (!client) {
+        res.status(503).json({ error: "supabase_not_configured" });
+        return;
+      }
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      const { data: updated, error } = await client.from("qc_suggestions").update({
+        status: parsed.data.decision,
+        decision_note: parsed.data.note ?? "",
+        reviewed_at: nowIso,
+        ...parsed.data.decision === "applied" ? { applied_at: nowIso } : {}
+      }).eq("id", sugParsed.data).eq("book_id", idParsed.data).eq("user_id", req.user.id).select("*").maybeSingle();
+      if (error) {
+        res.status(500).json({ error: "update_failed", message: "Could not update suggestion decision." });
+        return;
+      }
+      if (!updated) {
+        res.status(404).json({ error: "not_found", message: "Suggestion not found." });
+        return;
+      }
+      res.json({ suggestion: updated });
+    }
+  );
   app.use("/api", (_req, res) => {
     res.status(404).json({ error: "not_found", message: "API endpoint not found." });
   });
@@ -6357,8 +10324,8 @@ function createApiApp(deps = {}) {
 }
 
 // server.ts
-var __filename = fileURLToPath(import.meta.url);
-var __dirname = path.dirname(__filename);
+var __filename = fileURLToPath2(import.meta.url);
+var __dirname = path2.dirname(__filename);
 async function startServer() {
   const cfg = getServerConfig();
   const app = createApiApp();
@@ -6371,11 +10338,11 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, "dist");
-    if (fs.existsSync(distDir)) {
+    const distDir = path2.resolve(__dirname, "dist");
+    if (fs2.existsSync(distDir)) {
       app.use(express2.static(distDir));
       app.get("*", (_req, res) => {
-        res.sendFile(path.join(distDir, "index.html"));
+        res.sendFile(path2.join(distDir, "index.html"));
       });
     }
   }
